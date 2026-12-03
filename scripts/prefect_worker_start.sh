@@ -157,6 +157,14 @@ main() {
     "" \
     --concurrency-limit 1 \
     --collision-strategy ENQUEUE
+  # Manual, one-off station id cutover. The flow defaults to dry_run=true.
+  deploy_flow \
+    "pipelines/flows/station_registry_initial_load.py:station_registry_initial_load" \
+    "station-registry-initial-load" \
+    "${PREFECT_CANONICAL_WORK_POOL}" \
+    "" \
+    --concurrency-limit 1 \
+    --collision-strategy ENQUEUE
   deploy_flow \
     "pipelines/flows/canonical_shadow_publish.py:canonical_shadow_publish" \
     "canonical-shadow-publish" \

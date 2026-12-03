@@ -16,6 +16,7 @@ OPS_AUDIT_SQL = SQL_DIR / "02_ops_audit.sql"
 INFERENCE_TABLES_SQL = SQL_DIR / "03_inference_tables.sql"
 STATION_OVERRIDES_SQL = SQL_DIR / "04_station_overrides_table.sql"
 RESPIRA_CONTROL_SQL = SQL_DIR / "05_respira_control.sql"
+RESPIRA_CONTROL_VIEWS_SQL = SQL_DIR / "06_respira_control_views.sql"
 logger = logging.getLogger(__name__)
 _DOLLAR_QUOTE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -314,4 +315,27 @@ def ensure_respira_control(
         raise RuntimeError(
             "Unable to ensure respira_control and respira_private; station "
             "identity, publication policy and routing depend on them."
+        ) from exc
+
+
+def ensure_respira_control_views(engine: Engine, *, backend_role: str) -> None:
+    """Create or replace the respira_control views and grant the backend SELECT.
+
+    Must run after the respira_control tables exist (ensure_respira_control):
+    the views select from them. Like ensure_station_overrides_table, a failure
+    raises: both the pipeline and respira-webapp resolve station publication
+    through effective_station_policy, so a bootstrap that could not create it
+    has left both without a policy.
+    """
+    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
+
+    sql = RESPIRA_CONTROL_VIEWS_SQL.read_text(encoding="utf-8")
+    statements = _split_sql_statements(sql.format(backend_role=backend_role))
+
+    try:
+        execute_statements(engine, statements)
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Unable to create respira_control.effective_station_policy; it "
+            "needs the respira_control tables from ensure_respira_control."
         ) from exc

@@ -7,6 +7,7 @@ from pipelines.tasks.db import (
     ensure_ops_audit_tables,
     ensure_project_inference_tables,
     ensure_respira_control,
+    ensure_respira_control_views,
     ensure_station_overrides_table,
     get_engine,
     validate_backend_roles,
@@ -50,6 +51,13 @@ def warehouse_bootstrap() -> None:
             backend_role=settings.BACKEND_DB_ROLE,
             backend_private_role=settings.BACKEND_PRIVATE_DB_ROLE,
         )
+
+        # The views select from the respira_control tables, so this must stay
+        # after ensure_respira_control, which creates them. Fails
+        # loudly for the same reason as station_overrides: the pipeline and the
+        # backend both resolve publication through effective_station_policy.
+        logger.info("Ensuring respira_control views")
+        ensure_respira_control_views(engine, backend_role=settings.BACKEND_DB_ROLE)
     finally:
         engine.dispose()
 

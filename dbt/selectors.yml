@@ -166,6 +166,20 @@ selectors:
       method: path
       value: models/projects/respira_gold
 
+  - name: project_respira_gold_station_inventory
+    description: >
+      Views the station registry and catalog sync read before the project run
+      (int_air_quality_stations, int_station_catalog and their project-level
+      parents). All views, so this is cheap; canonical parents are excluded
+      because the canonical flows own them.
+    definition:
+      intersection:
+        - method: path
+          value: models/projects/respira_gold
+        - method: fqn
+          value: int_station_catalog
+          parents: true
+
   - name: shared_core_seed
     description: Shared core metadata seeds (seed CSVs in dbt/seeds/, excluding per-project seeds under dbt/seeds/projects/).
     definition:

@@ -18,8 +18,24 @@ models:
               arguments:
                 values: ['inactive']
 
+  - name: int_air_quality_stations
+    description: "Canonical air-quality stations of the project (weather stations excluded)."
+    columns:
+      - name: code
+        tests:
+          - not_null
+          - unique
+          # Every station must already have a stable id. The pipeline assigns
+          # ids before the project run, so a failure here means that step was
+          # skipped or failed; int_station_id_map drops such a station instead
+          # of inventing an id for it.
+          - relationships:
+              arguments:
+                to: source('respira_control', 'station_id_registry')
+                field: station_code
+
   - name: int_station_id_map
-    description: "Internal mapping from canonical station ids to sequential respira_gold station ids."
+    description: "Internal mapping from canonical station ids to the stable ids in respira_control.station_id_registry."
     columns:
       - name: core_station_id
         tests: [not_null, unique]
@@ -27,6 +43,24 @@ models:
         tests: [not_null, unique]
       - name: station_code
         tests: [not_null, unique]
+
+  - name: int_station_catalog
+    description: >
+      Air-quality station inventory copied into respira_control.station_catalog
+      by the pipeline: one row per int_air_quality_stations row, with its
+      registry id, display name, sorted source codes, region and canonical
+      active flag. No coordinates.
+    columns:
+      - name: station_code
+        tests: [not_null, unique]
+      - name: station_id
+        tests: [not_null, unique]
+      - name: name
+        tests: [not_null]
+      - name: source_codes
+        tests: [not_null]
+      - name: is_active
+        tests: [not_null]
 
   - name: int_region_weather_stations
     description: "Internal one-to-one mapping from each region to its nearest available weather station, anchored on assigned air-quality stations or the region bbox center."
