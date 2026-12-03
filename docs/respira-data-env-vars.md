@@ -28,6 +28,18 @@ These variables are required for dbt and runtime DB access unless you use DB_DSN
 | DBT_POSTGRES_URI | No (legacy) | - | pipelines/config/settings.py | Backward-compatible legacy DSN input. |
 | REMOTE_PG_NAME | No (legacy) | - | pipelines/config/settings.py | Legacy alias for REMOTE_PG_DB. Prefer REMOTE_PG_DB. |
 
+## Backend Database Roles
+
+Roles of the respira-webapp backend that `warehouse_bootstrap` grants
+privileges to. They are created outside this repository; when a role does not
+exist, its grants are skipped with a notice. Both must be bare lower-case
+identifiers and must be different roles. See docs/respira-control-contract.md.
+
+| Variable | Required | Default | Where used | Notes |
+|---|---|---|---|---|
+| BACKEND_DB_ROLE | No | backenduser | pipelines/config/settings.py, pipelines/flows/warehouse_bootstrap.py | Public backend credential. Gets CRUD on respira_gold.station_overrides and the respira_control policy tables, append on the policy audit, read on the rest of respira_control; nothing on respira_private. |
+| BACKEND_PRIVATE_DB_ROLE | No | backend_private_reader | pipelines/config/settings.py, pipelines/flows/warehouse_bootstrap.py | Backend credential for private stations. Gets SELECT on respira_private (current and future relations) and nothing else. |
+
 ## Prefect API and Worker
 
 | Variable | Required | Default | Where used | Notes |
