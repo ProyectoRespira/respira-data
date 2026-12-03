@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pipelines.compat import flow, get_flow_context, get_run_logger
-from pipelines.config.projects import get_project_config
+from pipelines.config.projects import ProjectConfig, get_project_config
 from pipelines.config.settings import get_settings
 from pipelines.flows.project_inference import project_inference
 from pipelines.tasks.artifacts import (
@@ -94,11 +94,90 @@ def _sync_station_inventory(settings, engine, project, ctx, logger) -> None:
     )
 
 
+def _prepare_project(settings, engine, project: ProjectConfig, ctx, logger) -> None:
+    """Project seeds, their blocking tests and the station inventory sync.
+
+    Everything that has to be in place before the routing snapshot: the
+    snapshot reads the station catalog that the inventory sync refreshes.
+    """
+    if project.dbt_seed_selector:
+        seed_result = dbt_seed_selector(settings, selector=project.dbt_seed_selector)
+        seed_summary = _summary_from_result(seed_result)
+        persist_dbt_audit(engine, seed_result, seed_summary, ctx)
+        raise_if_failed(
+            seed_result,
+            f"dbt project seed stage failed for {project.project_code}",
+        )
+
+    if project.dbt_seed_tests_selector:
+        seed_test_result = dbt_test_selector(
+            settings, selector=project.dbt_seed_tests_selector
+        )
+        seed_test_summary = _summary_from_result(seed_test_result)
+        persist_dbt_audit(engine, seed_test_result, seed_test_summary, ctx)
+        raise_if_failed(
+            seed_test_result,
+            f"dbt project seed tests failed for {project.project_code}",
+        )
+
+    if project.dbt_station_inventory_selector:
+        _sync_station_inventory(settings, engine, project, ctx, logger)
+
+
+def _run_project(
+    settings,
+    engine,
+    project: ProjectConfig,
+    ctx,
+    logger,
+    *,
+    dbt_vars: dict,
+    as_of: datetime | None,
+) -> None:
+    """Run and test the project's models from the routing snapshot, then infer."""
+    project_result = dbt_run_selector(
+        settings, selector=project.dbt_selector, vars_payload=dbt_vars
+    )
+    project_summary = _summary_from_result(project_result)
+    persist_dbt_audit(engine, project_result, project_summary, ctx)
+    raise_if_failed(
+        project_result, f"dbt project stage failed for {project.project_code}"
+    )
+
+    test_result = dbt_test_selector(
+        settings, selector=project.dbt_tests_selector, vars_payload=dbt_vars
+    )
+    test_summary = _summary_from_result(test_result)
+    persist_dbt_audit(engine, test_result, test_summary, ctx)
+
+    if (
+        test_result.status != "success"
+        and int(test_summary.get("tests_failed", 0)) <= 0
+    ):
+        raise RuntimeError(
+            f"dbt project tests command failed unexpectedly for {project.project_code}"
+        )
+
+    if should_alert_on_tests(test_summary):
+        ctx["selector"] = project.dbt_tests_selector
+        notify_dbt_tests_failed(ctx, test_summary)
+        logger.warning(format_test_alert(test_summary, project.dbt_tests_selector))
+
+    if project.inference_enabled:
+        project_inference(project_code=project.project_code, as_of=as_of, engine=engine)
+
+
 @flow(name="project_pipeline")
 def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
     logger = get_run_logger()
     settings = get_settings()
     project = get_project_config(project_code)
+    # Downstream projects read this one's models (respira_private takes its
+    # station ids from gold's int_station_id_map), so they are built in this
+    # same run, after it, from the same routing snapshot.
+    projects = [project] + [
+        get_project_config(code) for code in project.downstream_projects
+    ]
     engine = get_engine(settings)
     ensure_ops_audit_tables(engine)
 
@@ -119,76 +198,31 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         persist_dbt_audit(engine, deps_result, deps_summary, ctx)
         raise_if_failed(deps_result, "dbt deps failed")
 
-        if project.dbt_seed_selector:
-            seed_result = dbt_seed_selector(
-                settings, selector=project.dbt_seed_selector
-            )
-            seed_summary = _summary_from_result(seed_result)
-            persist_dbt_audit(engine, seed_result, seed_summary, ctx)
-            raise_if_failed(
-                seed_result,
-                f"dbt project seed stage failed for {project.project_code}",
-            )
+        # Each dbt stage is audited under the project it builds.
+        for current in projects:
+            ctx["project_code"] = current.project_code
+            _prepare_project(settings, engine, current, ctx, logger)
 
-        if project.dbt_seed_tests_selector:
-            seed_test_result = dbt_test_selector(
-                settings, selector=project.dbt_seed_tests_selector
-            )
-            seed_test_summary = _summary_from_result(seed_test_result)
-            persist_dbt_audit(engine, seed_test_result, seed_test_summary, ctx)
-            raise_if_failed(
-                seed_test_result,
-                f"dbt project seed tests failed for {project.project_code}",
-            )
-
-        if project.dbt_station_inventory_selector:
-            _sync_station_inventory(settings, engine, project, ctx, logger)
-
-        # Frozen after the registry and catalog are current and before the
-        # project's models run; every dbt call below routes stations from this
-        # snapshot only, and policy changes made meanwhile apply to the next
-        # run. A failure here stops the run before any project output changes.
+        # Frozen once per run, after the registry and catalog are current and
+        # before any project's models run; every dbt call below routes stations
+        # from this snapshot only, and policy changes made meanwhile apply to
+        # the next run. A failure here stops the run before any project output
+        # changes.
         routing = snapshot_station_routing(
             engine, flow_run_id=ctx.get("flow_run_id"), mode=settings.ROUTING_MODE
         )
         dbt_vars = routing.dbt_vars()
 
-        project_result = dbt_run_selector(
-            settings, selector=project.dbt_selector, vars_payload=dbt_vars
-        )
-        project_summary = _summary_from_result(project_result)
-        persist_dbt_audit(engine, project_result, project_summary, ctx)
-        raise_if_failed(
-            project_result, f"dbt project stage failed for {project.project_code}"
-        )
-
-        test_result = dbt_test_selector(
-            settings, selector=project.dbt_tests_selector, vars_payload=dbt_vars
-        )
-        test_summary = _summary_from_result(test_result)
-        persist_dbt_audit(engine, test_result, test_summary, ctx)
-
-        if (
-            test_result.status != "success"
-            and int(test_summary.get("tests_failed", 0)) <= 0
-        ):
-            raise RuntimeError(
-                f"dbt project tests command failed unexpectedly for {project.project_code}"
+        # A failing project stops the run, so a downstream project never builds
+        # on top of an upstream run that did not complete.
+        for current in projects:
+            ctx["project_code"] = current.project_code
+            _run_project(
+                settings, engine, current, ctx, logger, dbt_vars=dbt_vars, as_of=as_of
             )
-
-        if should_alert_on_tests(test_summary):
-            ctx["selector"] = project.dbt_tests_selector
-            notify_dbt_tests_failed(ctx, test_summary)
-            logger.warning(format_test_alert(test_summary, project.dbt_tests_selector))
-
-        if project.inference_enabled:
-            project_inference(
-                project_code=project.project_code, as_of=as_of, engine=engine
+            logger.info(
+                "project_pipeline completed for project_code=%s", current.project_code
             )
-
-        logger.info(
-            "project_pipeline completed for project_code=%s", project.project_code
-        )
     except Exception as exc:  # noqa: BLE001
         notify_flow_failure(ctx, str(exc))
         raise
