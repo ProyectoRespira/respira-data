@@ -115,3 +115,4 @@ vars:
         hum: hum
         co2: co2
         tvoc_index: tvoc_index
+        nox_index: nox_index
