@@ -15,6 +15,7 @@ SQL_DIR = PIPELINES_ROOT / "sql"
 OPS_AUDIT_SQL = SQL_DIR / "02_ops_audit.sql"
 INFERENCE_TABLES_SQL = SQL_DIR / "03_inference_tables.sql"
 STATION_OVERRIDES_SQL = SQL_DIR / "04_station_overrides_table.sql"
+RESPIRA_CONTROL_SQL = SQL_DIR / "05_respira_control.sql"
 logger = logging.getLogger(__name__)
 _DOLLAR_QUOTE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -249,4 +250,70 @@ def ensure_station_overrides_table(engine: Engine, *, backend_role: str) -> None
         raise RuntimeError(
             "Unable to ensure respira_gold.station_overrides; the pipeline "
             "depends on this table through the respira_webapp dbt source."
+        ) from exc
+
+
+# Unquoted identifiers fold to lower case, so a role name with capitals would
+# be granted under a different name than the one pg_roles is checked for. A
+# dollar sign is excluded too: the names are rendered inside `do $$ ... $$`
+# bodies, where `$$` would close the quote. 63 is PostgreSQL's identifier limit.
+_ROLE_NAME_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+
+
+def _validate_role_name(role: str, setting_name: str) -> str:
+    """Reject anything that is not a bare, lower-case SQL identifier.
+
+    Role names are interpolated into GRANT statements rather than bound as
+    parameters — PostgreSQL accepts no placeholder for a role — so they are
+    checked here instead of trusting the setting.
+    """
+    if not _ROLE_NAME_RE.fullmatch(role):
+        raise ValueError(
+            f"{setting_name} must be a bare lower-case SQL identifier, got {role!r}."
+        )
+    return role
+
+
+def ensure_respira_control(
+    engine: Engine, *, backend_role: str, backend_private_role: str
+) -> None:
+    """Provision respira_control and respira_private and their role grants.
+
+    respira_control holds station identity, publication policies and routing
+    snapshots; respira_private is the empty schema the private dbt output is
+    built into. Both are owned by the user this runs as. See
+    docs/respira-control-contract.md for what each role may do.
+
+    Like ensure_station_overrides_table, a failure is never swallowed: the
+    routing and identity steps depend on these relations, and a bootstrap that
+    reports success without them, or with the grants half applied, would hide
+    exactly the gap it exists to close. The statements run in one transaction,
+    so a failure leaves nothing half applied either.
+    """
+    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
+    _validate_role_name(backend_private_role, "BACKEND_PRIVATE_DB_ROLE")
+    if backend_role == backend_private_role:
+        # One role cannot both read respira_private and be kept out of it.
+        raise ValueError(
+            "BACKEND_DB_ROLE and BACKEND_PRIVATE_DB_ROLE must be different roles, "
+            f"both are {backend_role!r}."
+        )
+
+    sql = RESPIRA_CONTROL_SQL.read_text(encoding="utf-8")
+    # Same rendering as ensure_station_overrides_table: str.format, then the
+    # dollar-quote-aware splitter, because the file holds `do $$ ... $$` blocks
+    # and function bodies that a naive split on ";" would tear apart.
+    statements = _split_sql_statements(
+        sql.format(
+            backend_role=backend_role,
+            backend_private_role=backend_private_role,
+        )
+    )
+
+    try:
+        execute_statements(engine, statements)
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Unable to ensure respira_control and respira_private; station "
+            "identity, publication policy and routing depend on them."
         ) from exc
