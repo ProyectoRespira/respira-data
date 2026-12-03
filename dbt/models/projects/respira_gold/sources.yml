@@ -44,3 +44,26 @@ sources:
         tests:
           - dbt_utils.unique_combination_of_columns:
               combination_of_columns: ["station_code", "field"]
+
+  - name: respira_control
+    description: >
+      Control-plane tables shared with respira-webapp (DATA 01 contract).
+      warehouse_bootstrap provisions them and the Prefect pipeline writes the
+      ones read here, outside dbt: dbt only reads them. The schema is fixed —
+      unlike gold models it is never target-prefixed, because the pipeline and
+      the backend address it by its literal name.
+    schema: respira_control
+    tables:
+      - name: station_id_registry
+        description: >
+          Stable station_code -> station_id assignment. Rows are added by
+          pipelines/tasks/station_registry.py before each project run and are
+          never deleted or reused; a station that leaves the inventory only
+          gets retired_at.
+        columns:
+          - name: station_code
+            description: "dim_stations.code. Primary key."
+            tests: [not_null, unique]
+          - name: station_id
+            description: "The id exposed as stations.id. Never changes for a code."
+            tests: [not_null, unique]

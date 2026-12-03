@@ -25,20 +25,13 @@ regions as (
 )
 
 select
+  -- Stable: assigned once per station_code in respira_control.station_id_registry
+  -- and never reused (see int_station_id_map).
   sm.project_station_id as id,
-  -- The pipeline's stable natural key, exposed to the backend so the Backoffice
-  -- can address a station in `station_overrides`. `id` cannot serve for that:
-  -- it comes from a row_number() in int_station_id_map and shifts whenever a
-  -- station is added.
+  -- The pipeline's natural key, exposed to the backend so the Backoffice can
+  -- address a station in `station_overrides` and the respira_control tables.
   s.code as station_code,
-  case
-    when lower(coalesce(s.properties->>'source', '')) = 'fiuna' then 'FIUNA: ' || s.name
-    when lower(coalesce(s.properties->>'source', '')) = 'airelibre' then 'AireLibre: ' || s.name
-    when lower(coalesce(s.properties->>'source', '')) = 'mades open' then 'MADES: ' || s.name
-    when lower(coalesce(s.properties->>'source', '')) = 'respira' then
-      'Respira: ' || regexp_replace(s.name, '^Respira:\\s*', '', 'i')
-    else s.name
-  end as name,
+  {{ station_display_name('s.properties', 's.name') }} as name,
   s.latitude,
   s.longitude,
   r.id as region_id,
