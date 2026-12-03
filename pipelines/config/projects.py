@@ -18,6 +18,10 @@ class ProjectConfig:
     inference_results_table: str
     dbt_seed_selector: str | None = None
     dbt_seed_tests_selector: str | None = None
+    # Views the station registry and catalog sync read. When set,
+    # project_pipeline builds them, assigns station ids and refreshes
+    # respira_control.station_catalog before the project's dbt run.
+    dbt_station_inventory_selector: str | None = None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -43,6 +47,7 @@ PROJECTS: dict[str, ProjectConfig] = {
         inference_source_table="respira_gold.station_inference_features",
         inference_runs_table="respira_gold.inference_runs",
         inference_results_table="respira_gold.inference_results",
+        dbt_station_inventory_selector="project_respira_gold_station_inventory",
         # No project-scoped seeds: station_status_seed.csv was the only one, and
         # the backoffice's respira_webapp.station_overrides table replaced it.
         # project_pipeline skips the seed stage while these are None.
