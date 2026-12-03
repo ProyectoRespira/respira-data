@@ -1,2 +1,3 @@
 id,owner_organization_code,code,name,description,default_timezone,active
 1,respira,respira_gold,Respira Gold,Proyecto Respira Gold para la ciudad de Asunción,UTC,true
+2,respira,respira_private,Respira Private,Serving institucional con todas las estaciones de calidad de aire (públicas y privadas),UTC,true

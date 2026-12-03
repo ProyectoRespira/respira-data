@@ -1,0 +1,99 @@
+version: 2
+
+# Same column contracts and data tests as the respira_gold models of the same
+# name: Django reads both schemas with one set of models. The SQL is shared
+# through macros/project_serving/.
+
+models:
+  - name: respira_private__int_station_status_overrides
+    description: "respira_private-scoped manual shutdown overrides, read from respira_webapp.station_overrides like respira_gold's."
+    columns:
+      - name: core_station_id
+        tests: [not_null]
+      - name: station_code
+        tests: [not_null, unique]
+      - name: status
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['inactive']
+
+  - name: respira_private__int_region_weather_stations
+    description: "Nearest weather station per region; only feeds regions.has_weather_data here."
+    columns:
+      - name: region_code
+        tests: [not_null, unique]
+      - name: station_code
+        tests: [not_null]
+
+  - name: respira_private__regions
+    description: "Regions table for the institutional panel (relation respira_private.regions)."
+    columns:
+      - name: id
+        tests: [not_null, unique]
+      - name: region_code
+        tests: [not_null, unique]
+      - name: name
+        tests: [not_null]
+
+  - name: respira_private__stations
+    description: "Every air-quality station, public and private (relation respira_private.stations). ids come from int_station_id_map, the same as respira_gold."
+    columns:
+      - name: id
+        tests: [not_null, unique]
+      - name: station_code
+        description: "Stable natural key (dim_stations.code)."
+        tests: [not_null, unique]
+      - name: region_id
+        tests:
+          - relationships:
+              arguments:
+                to: ref('respira_private__regions')
+                field: id
+      - name: name
+        tests: [not_null]
+      - name: is_station_on
+        tests: [not_null]
+      - name: is_pattern_station
+        tests: [not_null]
+
+  - name: respira_private__station_readings_gold
+    description: "Hourly readings for every air-quality station over the full canonical history (relation respira_private.station_readings_gold)."
+    columns:
+      - name: station_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('respira_private__stations')
+                field: id
+      - name: date_localtime
+        tests: [not_null]
+      - name: pm1
+        tests: [not_null]
+      - name: pm2_5
+        tests: [not_null]
+      - name: pm10
+        tests: [not_null]
+      - name: pm2_5_skew_6h
+        tests: [not_null]
+      - name: aqi_pm2_5
+        tests: [not_null]
+      - name: aqi_pm10
+        tests: [not_null]
+      - name: aqi_level
+        tests: [not_null]
+      - name: aqi_pm2_5_skew_24h
+        tests: [not_null]
+
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["station_id", "date_localtime"]
+      - dbt_utils.sequential_values:
+          arguments:
+            column_name: date_localtime
+            interval: 1
+            datepart: hour
+            group_by_columns: ["station_id"]

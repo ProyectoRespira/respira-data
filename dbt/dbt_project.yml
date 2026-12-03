@@ -36,6 +36,10 @@ models:
           +schema: respira_gold
         inference:
           +schema: respira_gold
+      # Institutional serving: every air-quality station, public or private.
+      # Readable only by the private backend role; see its README.md.
+      respira_private:
+        +schema: respira_private
 seeds:
   respira_data:
     +schema: core

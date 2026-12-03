@@ -99,7 +99,7 @@ Si `MODEL_6H_PATH` y `MODEL_12H_PATH` no están definidos, el pipeline del proye
 - `ops.measurement_stream_state`
 - `ops.inference_station_status`
 
-Además, `warehouse_bootstrap` crea tablas de inferencia por proyecto según `prefect/config/projects.py`. Para `respira_gold`:
+Además, `warehouse_bootstrap` crea tablas de inferencia para cada proyecto con `inference_enabled` según `pipelines/config/projects.py` (no para `respira_private`). Para `respira_gold`:
 
 - `respira_gold.inference_runs`
 - `respira_gold.inference_results`
@@ -148,3 +148,4 @@ de las tablas legacy esta documentado en
 - `project_pipeline` falla si falla el seed del proyecto, sus seed tests bloqueantes, o el run dbt del proyecto
 - `project_pipeline` alerta por Slack si fallan tests del proyecto, pero no corta el pipeline por fallas de data tests
 - `project_pipeline` corre inferencia solo si el proyecto la tiene habilitada
+- `project_pipeline(project_code=respira_gold)` construye después, en la misma corrida, los proyectos de `downstream_projects` (hoy `respira_private`, sin inferencia), con el mismo snapshot de routing (`routing_run_id`); el inventario de estaciones y el snapshot se hacen una sola vez, antes de gold. Si gold falla, `respira_private` no corre. No hay deployment propio para `respira_private`; se puede correr a mano con `project_code=respira_private` una vez construido gold
