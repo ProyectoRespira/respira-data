@@ -76,6 +76,8 @@ typed as (
 
     nullif("tvocIndex"::text, '')::numeric as tvoc_index,
 
+    nullif("noxIndex"::text, '')::numeric as nox_index,
+
     nullif(model::text, '') as sensor_model,
     nullif(serialno::text, '') as serial_number,
     nullif("firmwareVersion"::text, '') as firmware_version,
