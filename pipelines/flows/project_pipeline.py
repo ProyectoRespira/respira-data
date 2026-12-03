@@ -26,6 +26,7 @@ from pipelines.tasks.gates import (
     should_alert_on_tests,
 )
 from pipelines.tasks.notifications import notify_dbt_tests_failed, notify_flow_failure
+from pipelines.tasks.routing import snapshot_station_routing
 from pipelines.tasks.station_registry import (
     sync_station_catalog,
     sync_station_id_registry,
@@ -77,18 +78,19 @@ def _sync_station_inventory(settings, engine, project, ctx, logger) -> None:
     )
 
     registry = sync_station_id_registry(engine, schema_name=project.schema_name)
+    # Counts only: station codes of private stations must not reach the logs.
     logger.info(
         "station_id_registry: %s stations, assigned=%s retired=%s reactivated=%s",
         registry.inventory_count,
-        list(registry.assigned),
-        list(registry.retired),
-        list(registry.reactivated),
+        len(registry.assigned),
+        len(registry.retired),
+        len(registry.reactivated),
     )
     catalog = sync_station_catalog(engine, schema_name=project.schema_name)
     logger.info(
         "station_catalog: %s stations, removed=%s",
         catalog.station_count,
-        list(catalog.removed),
+        len(catalog.removed),
     )
 
 
@@ -142,14 +144,27 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         if project.dbt_station_inventory_selector:
             _sync_station_inventory(settings, engine, project, ctx, logger)
 
-        project_result = dbt_run_selector(settings, selector=project.dbt_selector)
+        # Frozen after the registry and catalog are current and before the
+        # project's models run; every dbt call below routes stations from this
+        # snapshot only, and policy changes made meanwhile apply to the next
+        # run. A failure here stops the run before any project output changes.
+        routing = snapshot_station_routing(
+            engine, flow_run_id=ctx.get("flow_run_id"), mode=settings.ROUTING_MODE
+        )
+        dbt_vars = routing.dbt_vars()
+
+        project_result = dbt_run_selector(
+            settings, selector=project.dbt_selector, vars_payload=dbt_vars
+        )
         project_summary = _summary_from_result(project_result)
         persist_dbt_audit(engine, project_result, project_summary, ctx)
         raise_if_failed(
             project_result, f"dbt project stage failed for {project.project_code}"
         )
 
-        test_result = dbt_test_selector(settings, selector=project.dbt_tests_selector)
+        test_result = dbt_test_selector(
+            settings, selector=project.dbt_tests_selector, vars_payload=dbt_vars
+        )
         test_summary = _summary_from_result(test_result)
         persist_dbt_audit(engine, test_result, test_summary, ctx)
 
