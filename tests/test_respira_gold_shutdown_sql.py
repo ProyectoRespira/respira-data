@@ -10,9 +10,15 @@ def _read_model(relative_path: str) -> str:
 
 
 def test_station_readings_gold_filters_inactive_air_quality_stations():
-    sql = _read_model("dbt/models/projects/respira_gold/gold/station_readings_gold.sql")
+    # The model body is shared with respira_private through a macro; the gold
+    # model file only calls it for its own project.
+    model = _read_model(
+        "dbt/models/projects/respira_gold/gold/station_readings_gold.sql"
+    )
+    sql = _read_model("dbt/macros/project_serving/station_readings_gold.sql")
 
-    assert "ref('int_air_quality_stations')" in sql
+    assert "project_serving_station_readings_gold('respira_gold')" in model
+    assert "project_ref(project_code, 'int_air_quality_stations')" in sql
     assert "where status = 'active'" in sql
     assert "join active_air_quality_stations active_stations" in sql
 

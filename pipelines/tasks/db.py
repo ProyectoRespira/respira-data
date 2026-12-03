@@ -197,6 +197,15 @@ def _render_sql_template(path: Path, **kwargs: str) -> list[str]:
 
 
 def ensure_project_inference_tables(engine: Engine, project: ProjectConfig) -> None:
+    # A project without inference has no table names to render, and must not
+    # get ML tables (or the schema, which the template also creates) from here.
+    if not project.inference_enabled:
+        logger.info(
+            "Inference disabled for project %s; skipping inference tables",
+            project.project_code,
+        )
+        return
+
     statements = _render_sql_template(
         INFERENCE_TABLES_SQL,
         schema_name=project.schema_name,
