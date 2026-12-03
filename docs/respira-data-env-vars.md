@@ -90,6 +90,12 @@ identifiers and must be different roles. See docs/respira-control-contract.md.
 | DBT_TIMEOUT_PROJECT_S | No | 1200 | pipelines/config/settings.py | Timeout for project run. |
 | DBT_TIMEOUT_TESTS_S | No | 1200 | pipelines/config/settings.py | Timeout for dbt tests. |
 
+## Station Publication Routing
+
+| Variable | Required | Default | Where used | Notes |
+|---|---|---|---|---|
+| ROUTING_MODE | No | report | pipelines/config/settings.py, pipelines/tasks/routing.py | `report` or `enforce`. Before any dbt project runs, project_pipeline freezes every station's publication decision into `respira_control.station_routing` and passes the snapshot id to dbt as the `routing_run_id` var. `report` writes and reports the snapshot without changing outputs; `enforce` is recorded on `station_routing_run.mode`, but no model acts on it yet. Unreadable control tables, duplicate codes or ids, invalid policies and public policies for codes missing from the catalog fail the run before any project starts. |
+
 ## Inference and Backfill
 
 | Variable | Required | Default | Where used | Notes |
