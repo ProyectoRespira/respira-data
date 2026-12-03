@@ -478,6 +478,11 @@ def _patch_bootstrap(monkeypatch, calls: list[str]):
         "ensure_station_overrides_table",
         lambda _engine, **_kwargs: calls.append("station_overrides"),
     )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_respira_control_views",
+        lambda _engine, **_kwargs: calls.append("respira_control_views"),
+    )
 
 
 def test_warehouse_bootstrap_provisions_respira_control(monkeypatch):

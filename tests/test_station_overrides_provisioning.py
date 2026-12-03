@@ -242,6 +242,11 @@ def test_warehouse_bootstrap_provisions_station_overrides(monkeypatch):
         "ensure_respira_control",
         lambda _engine, **_kwargs: calls.append("respira_control"),
     )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_respira_control_views",
+        lambda _engine, **_kwargs: calls.append("respira_control_views"),
+    )
 
     captured: dict[str, object] = {}
 

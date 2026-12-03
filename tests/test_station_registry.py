@@ -236,7 +236,7 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
     order: list[str] = []
     ok = SimpleNamespace(status="success", command="dbt", run_results_path=None)
 
-    def _run(_settings, selector):
+    def _run(_settings, selector, vars_payload=None):
         order.append(f"run:{selector}")
         if selector == project.dbt_station_inventory_selector:
             return SimpleNamespace(
@@ -255,13 +255,17 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
         "ensure_ops_audit_tables": MagicMock(),
         "get_engine": MagicMock(return_value=MagicMock()),
         "get_settings": MagicMock(
-            return_value=SimpleNamespace(DBT_TARGET="prod", SLACK_WEBHOOK_URL=None)
+            return_value=SimpleNamespace(
+                DBT_TARGET="prod", SLACK_WEBHOOK_URL=None, ROUTING_MODE="report"
+            )
         ),
         "get_project_config": MagicMock(return_value=project),
         "dbt_deps": MagicMock(side_effect=lambda _s: order.append("deps") or ok),
         "dbt_run_selector": MagicMock(side_effect=_run),
         "dbt_test_selector": MagicMock(
-            side_effect=lambda _s, selector: order.append("test") or ok
+            side_effect=lambda _s, selector, vars_payload=None: (
+                order.append("test") or ok
+            )
         ),
         "_summary_from_result": MagicMock(return_value={"tests_failed": 0}),
         "persist_dbt_audit": MagicMock(),
@@ -270,6 +274,11 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
         "sync_station_id_registry": MagicMock(
             side_effect=lambda _e, schema_name: (
                 order.append(f"registry:{schema_name}") or registry
+            )
+        ),
+        "snapshot_station_routing": MagicMock(
+            side_effect=lambda *_a, **_k: (
+                order.append("routing") or MagicMock(dbt_vars=lambda: {})
             )
         ),
         "sync_station_catalog": MagicMock(
@@ -287,11 +296,13 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
 def test_project_pipeline_assigns_ids_and_refreshes_catalog_before_the_project_run():
     order = _run_pipeline(_project("project_respira_gold_station_inventory"))
 
-    assert order[:5] == [
+    # The routing snapshot reads the catalog, so it follows both syncs.
+    assert order[:6] == [
         "deps",
         "run:project_respira_gold_station_inventory",
         "registry:respira_gold",
         "catalog:respira_gold",
+        "routing",
         "run:project_respira_gold",
     ]
 

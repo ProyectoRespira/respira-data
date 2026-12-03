@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote_plus
 
 from pydantic import PositiveInt
@@ -25,6 +26,11 @@ class RuntimeSettings(BaseSettings):
     # bootstrap grants it SELECT on respira_private and nothing else, and keeps
     # BACKEND_DB_ROLE out of that schema; the two must be different roles.
     BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
+
+    # How project runs act on the per-run station routing snapshot. "report"
+    # writes and reports it without changing outputs; "enforce" is recorded on
+    # the snapshot but no model acts on it yet.
+    ROUTING_MODE: Literal["report", "enforce"] = "report"
 
     DBT_PROJECT_DIR: str = str(REPO_ROOT / "dbt")
     DBT_PROFILES_DIR: str = str(REPO_ROOT / "dbt")
