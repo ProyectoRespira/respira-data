@@ -212,20 +212,6 @@ def ensure_project_inference_tables(engine: Engine, project: ProjectConfig) -> N
         )
 
 
-def _validate_backend_role(backend_role: str) -> str:
-    """Reject anything that is not a bare SQL identifier.
-
-    The role name is interpolated into the GRANT statements rather than bound as
-    a parameter — PostgreSQL does not accept a placeholder for a role — so it is
-    checked here instead of trusting the setting.
-    """
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", backend_role):
-        raise ValueError(
-            f"BACKEND_DB_ROLE must be a bare SQL identifier, got {backend_role!r}."
-        )
-    return backend_role
-
-
 def ensure_station_overrides_table(engine: Engine, *, backend_role: str) -> None:
     """Provision respira_gold.station_overrides and grant the backend CRUD on it.
 
@@ -236,7 +222,7 @@ def ensure_station_overrides_table(engine: Engine, *, backend_role: str) -> None
     gap this provisioning exists to close — the pipeline would be deployed
     against a relation that does not exist.
     """
-    _validate_backend_role(backend_role)
+    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
 
     sql = STATION_OVERRIDES_SQL.read_text(encoding="utf-8")
     # Rendered with str.format, then split by the dollar-quote-aware splitter:
@@ -274,6 +260,25 @@ def _validate_role_name(role: str, setting_name: str) -> str:
     return role
 
 
+def validate_backend_roles(backend_role: str, backend_private_role: str) -> None:
+    """Check both backend role settings before the bootstrap runs any SQL.
+
+    warehouse_bootstrap calls this first, so a bad setting fails the flow before
+    the ops tables or station_overrides are committed, instead of leaving the
+    warehouse half bootstrapped when ensure_respira_control rejects it later.
+    Whether a role is the bootstrap user itself is checked in the database,
+    which is the only place that knows current_user.
+    """
+    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
+    _validate_role_name(backend_private_role, "BACKEND_PRIVATE_DB_ROLE")
+    if backend_role == backend_private_role:
+        # One role cannot both read respira_private and be kept out of it.
+        raise ValueError(
+            "BACKEND_DB_ROLE and BACKEND_PRIVATE_DB_ROLE must be different roles, "
+            f"both are {backend_role!r}."
+        )
+
+
 def ensure_respira_control(
     engine: Engine, *, backend_role: str, backend_private_role: str
 ) -> None:
@@ -290,14 +295,7 @@ def ensure_respira_control(
     exactly the gap it exists to close. The statements run in one transaction,
     so a failure leaves nothing half applied either.
     """
-    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
-    _validate_role_name(backend_private_role, "BACKEND_PRIVATE_DB_ROLE")
-    if backend_role == backend_private_role:
-        # One role cannot both read respira_private and be kept out of it.
-        raise ValueError(
-            "BACKEND_DB_ROLE and BACKEND_PRIVATE_DB_ROLE must be different roles, "
-            f"both are {backend_role!r}."
-        )
+    validate_backend_roles(backend_role, backend_private_role)
 
     sql = RESPIRA_CONTROL_SQL.read_text(encoding="utf-8")
     # Same rendering as ensure_station_overrides_table: str.format, then the

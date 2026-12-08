@@ -20,6 +20,7 @@ change is verified; these tests guard the file and its wiring.
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
@@ -215,6 +216,15 @@ def test_immutability_is_enforced_by_triggers():
     )
     assert "if old.applied_at is not null then" in sql
     assert "if new.applied_at is null then" in sql
+    # ...and only an enforce run: gold is never reconciled to a report run.
+    assert "if old.mode is distinct from 'enforce' then" in sql
+    # The constraint is added outside create table, so an existing table
+    # gets it too, and validated, so stored violations fail the bootstrap.
+    assert (
+        "add constraint station_routing_run_applied_only_enforce "
+        "check (applied_at is null or mode = 'enforce') not valid" in sql
+    )
+    assert "validate constraint station_routing_run_applied_only_enforce" in sql
     assert (
         "(to_jsonb(new) - 'applied_at') is distinct from "
         "(to_jsonb(old) - 'applied_at')" in sql
@@ -306,9 +316,59 @@ def test_private_role_only_reads_respira_private():
 def test_roles_that_are_members_of_each_other_fail_the_bootstrap():
     sql = _normalized(_rendered_sql())
 
-    assert "pg_has_role('backenduser', 'backend_private_reader', 'MEMBER')" in sql
-    assert "pg_has_role('backend_private_reader', 'backenduser', 'MEMBER')" in sql
+    assert (
+        "pg_has_role(to_regrole('backenduser'), "
+        "to_regrole('backend_private_reader'), 'MEMBER')" in sql
+    )
+    assert (
+        "pg_has_role(to_regrole('backend_private_reader'), "
+        "to_regrole('backenduser'), 'MEMBER')" in sql
+    )
     assert "raise exception using message = 'Roles backenduser and" in sql
+
+
+def test_roles_that_are_the_bootstrap_user_or_its_members_fail_the_bootstrap():
+    sql = _normalized(_rendered_sql())
+
+    # The revokes would strip the pipeline's own privileges.
+    assert (
+        "if 'backenduser' = current_user or 'backend_private_reader' = current_user"
+        in sql
+    )
+    # Membership in the owner would hand over respira_private (or write access).
+    assert "pg_has_role(to_regrole('backenduser'), current_user, 'MEMBER')" in sql
+    assert (
+        "pg_has_role(to_regrole('backend_private_reader'), current_user, 'MEMBER')"
+        in sql
+    )
+    # Superusers get their own check and message.
+    assert "and rolsuper" in sql
+    assert "is a superuser" in sql
+
+
+def test_bootstrap_verifies_the_outcome_after_the_grants():
+    statements = db._split_sql_statements(_rendered_sql())
+    # The verification must run after both grant blocks, or it would check the
+    # state before the revokes.
+    last_grant = max(
+        i
+        for i, stmt in enumerate(statements)
+        if "alter default privileges in schema respira_private" in stmt
+    )
+    checks = [
+        i
+        for i, stmt in enumerate(statements)
+        if "pg_has_role(to_regrole('backenduser'), r.oid, 'MEMBER')" in stmt
+    ]
+    assert len(checks) == 1
+    assert checks[0] > last_grant
+
+    check = _normalized(statements[checks[0]])
+    # Every role each credential can act as, not only the role itself.
+    assert "pg_has_role(to_regrole('backend_private_reader'), r.oid, 'MEMBER')" in check
+    assert "'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'" in check
+    assert "has_any_column_privilege" in check
+    assert "'respira_control.station_id_seq', 'USAGE, SELECT, UPDATE'" in check
 
 
 def test_missing_roles_are_reported_not_silent():
@@ -374,8 +434,9 @@ def test_respira_control_sql_splits_into_executable_statements(tmp_path):
     statements = db.read_sql_statements(sql_path)
 
     dollar_quoted = [stmt for stmt in statements if "$$" in stmt]
-    # 3 functions + 4 trigger blocks + 3 role blocks.
-    assert len(dollar_quoted) == 10
+    # 3 functions + 4 trigger blocks + the applied-only-enforce
+    # constraint + 3 role blocks + the outcome check.
+    assert len(dollar_quoted) == 12
     for stmt in dollar_quoted:
         assert stmt.count("$$") == 2
         assert stmt.rstrip().endswith("$$")
@@ -445,6 +506,34 @@ def test_ensure_respira_control_rejects_unsafe_role_names(bad_role, which):
         db.ensure_respira_control(object(), **roles)
 
 
+@pytest.mark.parametrize(
+    ("backend_role", "backend_private_role"),
+    [("BackendUser", "backend_private_reader"), ("backenduser", "private$$")],
+)
+def test_warehouse_bootstrap_validates_roles_before_any_ddl(
+    monkeypatch, backend_role, backend_private_role
+):
+    calls: list[str] = []
+    _patch_bootstrap(monkeypatch, calls)
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_respira_control",
+        lambda _engine, **_kwargs: calls.append("respira_control"),
+    )
+
+    class _Settings:
+        BACKEND_DB_ROLE = backend_role
+        BACKEND_PRIVATE_DB_ROLE = backend_private_role
+
+    monkeypatch.setattr(warehouse_bootstrap_flow, "get_settings", _Settings)
+
+    with pytest.raises(ValueError):
+        _run_bootstrap()
+
+    # Nothing ran: no engine, no ops tables, no station_overrides.
+    assert calls == []
+
+
 def test_ensure_respira_control_rejects_the_same_role_twice():
     with pytest.raises(ValueError, match="must be different"):
         db.ensure_respira_control(
@@ -459,7 +548,20 @@ def test_backend_private_role_setting_defaults(monkeypatch):
     assert settings.BACKEND_PRIVATE_DB_ROLE != settings.BACKEND_DB_ROLE
 
 
+def _run_bootstrap() -> None:
+    # Called through .fn so the test exercises the bootstrap wiring without
+    # starting a Prefect flow run (and its ephemeral API server).
+    flow_fn = warehouse_bootstrap_flow.warehouse_bootstrap
+    getattr(flow_fn, "fn", flow_fn)()
+
+
 def _patch_bootstrap(monkeypatch, calls: list[str]):
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "get_run_logger",
+        lambda: logging.getLogger("warehouse_bootstrap_test"),
+    )
+
     class _Engine:
         def dispose(self):
             calls.append("dispose")
@@ -492,7 +594,7 @@ def test_warehouse_bootstrap_provisions_respira_control(monkeypatch):
 
     monkeypatch.setattr(warehouse_bootstrap_flow, "ensure_respira_control", _ensure)
 
-    warehouse_bootstrap_flow.warehouse_bootstrap()
+    _run_bootstrap()
 
     assert calls.index("ops") < calls.index("respira_control")
     assert captured["backend_role"]
@@ -512,6 +614,6 @@ def test_warehouse_bootstrap_fails_when_respira_control_cannot_be_provisioned(
     monkeypatch.setattr(warehouse_bootstrap_flow, "ensure_respira_control", _raise)
 
     with pytest.raises(RuntimeError):
-        warehouse_bootstrap_flow.warehouse_bootstrap()
+        _run_bootstrap()
 
     assert calls[-1] == "dispose"

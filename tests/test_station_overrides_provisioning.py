@@ -213,7 +213,17 @@ def test_ensure_station_overrides_table_propagates_failures(monkeypatch):
 
 @pytest.mark.parametrize(
     "bad_role",
-    ["backenduser; drop table x", "back enduser", "", '"quoted"', "1role"],
+    [
+        "backenduser; drop table x",
+        "back enduser",
+        "",
+        '"quoted"',
+        "1role",
+        # Same rule as respira_control: capitals fold to another role name, and
+        # a dollar sign could close the do-block quote.
+        "BackendUser",
+        "role$$",
+    ],
 )
 def test_ensure_station_overrides_table_rejects_unsafe_role_names(bad_role):
     """The role is interpolated into GRANT statements, so it is validated."""

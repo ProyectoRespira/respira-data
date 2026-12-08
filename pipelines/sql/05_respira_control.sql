@@ -31,8 +31,11 @@
 -- therefore build their message by concatenation instead of using the
 -- substitution form. The file is also rendered with str.format, so it carries
 -- no curly braces other than the two role placeholders. Every statement is
--- idempotent and fully qualified: re-running the bootstrap converges to the
--- same state.
+-- fully qualified and safe to re-run. What a re-run does: it creates the
+-- objects that are missing, replaces the functions and views, and re-applies
+-- the grants of the role blocks at the end. A table, index or trigger that
+-- already exists is left exactly as it is, even if this file now defines it
+-- differently, so changing one of them needs its own migration step.
 
 create schema if not exists respira_control;
 create schema if not exists respira_private;
@@ -232,7 +235,7 @@ create index if not exists station_publication_policy_station_code_985ba7bb_like
     on respira_control.station_publication_policy (station_code varchar_pattern_ops);
 
 comment on table respira_control.station_publication_policy is
-'Explicit publication policy per station, administered in the respira-webapp Admin. Overrides the source policies. No foreign key to the catalog: a policy may be set before the station appears.';
+'Explicit publication policy per station, administered in the respira-webapp Admin. Overrides the source policies. No foreign key to the catalog: a private policy may exist for a code not yet in the catalog, but a public policy for a code missing from the catalog makes the station routing snapshot fail the flow on purpose, so a mistyped code cannot leave the operator believing a station is published.';
 comment on column respira_control.station_publication_policy.station_code is
 'dim_stations.code the policy applies to.';
 comment on column respira_control.station_publication_policy.is_public is
@@ -350,6 +353,29 @@ create table if not exists respira_control.station_routing_run (
 create index if not exists station_routing_run_created_at_idx
     on respira_control.station_routing_run (created_at desc);
 
+-- A report run is a snapshot only: gold is never reconciled to it, so it can
+-- never be recorded as applied. Added here rather than inside create table so
+-- a table created before this rule existed gets it too. It is added NOT VALID
+-- and then validated, so a stored row that breaks the rule fails the
+-- bootstrap instead of being silently grandfathered. Covers INSERT and
+-- UPDATE; the guard trigger below rejects the update with a clearer message.
+do $$
+begin
+    if not exists (
+        select 1
+        from pg_constraint
+        where conname = 'station_routing_run_applied_only_enforce'
+          and conrelid = 'respira_control.station_routing_run'::regclass
+    ) then
+        alter table respira_control.station_routing_run
+            add constraint station_routing_run_applied_only_enforce
+            check (applied_at is null or mode = 'enforce') not valid;
+    end if;
+    alter table respira_control.station_routing_run
+        validate constraint station_routing_run_applied_only_enforce;
+end
+$$;
+
 comment on table respira_control.station_routing_run is
 'One row per routing snapshot taken by the pipeline. Immutable except applied_at, which may be set once.';
 comment on column respira_control.station_routing_run.run_id is
@@ -365,7 +391,7 @@ comment on column respira_control.station_routing_run.private_count is
 comment on column respira_control.station_routing_run.default_private_count is
 'Of private_count, stations private only by default (no policy made them public).';
 comment on column respira_control.station_routing_run.applied_at is
-'When gold was reconciled to this snapshot; null until then. Set once, never cleared or changed.';
+'When gold was reconciled to this snapshot; null until then. Set once, never cleared or changed, and only on enforce runs.';
 
 create table if not exists respira_control.station_routing (
     run_id text not null,
@@ -435,7 +461,9 @@ end
 $$;
 
 -- A run is immutable except for one transition: applied_at from null to a
--- value, recorded once gold was reconciled to the snapshot. Comparing the
+-- value, recorded once gold was reconciled to the snapshot, and only for an
+-- enforce run. This trigger guards UPDATE and DELETE; inserting a report run
+-- that is already applied is rejected by the check constraint above. Comparing the
 -- rows as jsonb minus applied_at keeps the guard correct if a column is ever
 -- added, instead of silently letting the new column change.
 create or replace function respira_control.guard_station_routing_run()
@@ -457,6 +485,12 @@ begin
         raise exception using
             message = 'respira_control.station_routing_run ' || old.run_id
                 || ': the only allowed change is setting applied_at.';
+    end if;
+    if old.mode is distinct from 'enforce' then
+        raise exception using
+            message = 'respira_control.station_routing_run ' || old.run_id
+                || ' is a report run; gold is never reconciled to it, so it '
+                || 'cannot be applied.';
     end if;
     if (to_jsonb(new) - 'applied_at') is distinct from (to_jsonb(old) - 'applied_at') then
         raise exception using
@@ -497,26 +531,67 @@ $$;
 -- ---------------------------------------------------------------------------
 --
 -- Each block revokes everything first and then grants exactly the contract,
--- inside the bootstrap's single transaction. That makes the result converge
--- even if a privilege was once granted by hand, and keeps re-runs idempotent.
+-- inside the bootstrap's single transaction, so a privilege once granted by
+-- hand directly to the role is undone on every run. Revokes cannot undo what
+-- a role inherits from another role, or superuser; the checks before and
+-- after the blocks fail the bootstrap in those cases instead.
 
--- The two credentials must stay apart: if either could act as the other, the
--- public credential would read respira_private (or the private one would
--- reach respira_control). Checked only when both roles exist; failing the
--- bootstrap is the right outcome for that misconfiguration.
+-- The two credentials must stay apart from each other and from the user
+-- running this bootstrap, which owns both schemas. These checks run before
+-- the grants and give a specific message for the common mistakes; the outcome
+-- check at the end of the file is the complete rule.
+--
+-- * Neither may be a superuser: no revoke restricts a superuser.
+-- * Neither may be the bootstrap user. The role blocks below revoke
+--   everything from them, which would strip the pipeline's own privileges.
+-- * Neither may be a member of the bootstrap user, in any form (inherited or
+--   only through SET ROLE): the public credential could act as the owner of
+--   respira_private, the private one could write.
+-- * Neither may be a member of the other.
+--
+-- Role names go through to_regrole, which is null for a role that does not
+-- exist; pg_has_role is strict, so a missing role makes the test null instead
+-- of raising, and local or CI databases without the roles still bootstrap.
 do $$
+declare
+    superusers text;
 begin
-    if exists (select 1 from pg_roles where rolname = '{backend_role}')
-        and exists (select 1 from pg_roles where rolname = '{backend_private_role}')
+    select string_agg(rolname::text, ', ')
+    into superusers
+    from pg_roles
+    where rolname in ('{backend_role}', '{backend_private_role}')
+      and rolsuper;
+    if superusers is not null then
+        raise exception using
+            message = 'Backend role ' || superusers || ' is a superuser. No '
+                || 'grant or revoke restricts a superuser, so it would read '
+                || 'and write every schema. Use a plain login role.';
+    end if;
+    if '{backend_role}' = current_user or '{backend_private_role}' = current_user then
+        raise exception using
+            message = 'BACKEND_DB_ROLE and BACKEND_PRIVATE_DB_ROLE must not name '
+                || 'the user running the bootstrap (' || current_user || '): '
+                || 'revoking their privileges would strip the pipeline''s own.';
+    end if;
+    if pg_has_role(to_regrole('{backend_role}'), current_user, 'MEMBER') then
+        raise exception using
+            message = 'Role {backend_role} is a member of ' || current_user
+                || ', which owns respira_private: the public backend credential '
+                || 'would read private stations.';
+    end if;
+    if pg_has_role(to_regrole('{backend_private_role}'), current_user, 'MEMBER') then
+        raise exception using
+            message = 'Role {backend_private_role} is a member of ' || current_user
+                || ', which owns respira_control and respira_private: the private '
+                || 'backend credential would be able to write.';
+    end if;
+    if pg_has_role(to_regrole('{backend_role}'), to_regrole('{backend_private_role}'), 'MEMBER')
+        or pg_has_role(to_regrole('{backend_private_role}'), to_regrole('{backend_role}'), 'MEMBER')
     then
-        if pg_has_role('{backend_role}', '{backend_private_role}', 'MEMBER')
-            or pg_has_role('{backend_private_role}', '{backend_role}', 'MEMBER')
-        then
-            raise exception using
-                message = 'Roles {backend_role} and {backend_private_role} must not be '
-                    || 'members of each other: the public backend credential would '
-                    || 'reach respira_private, or the private one respira_control.';
-        end if;
+        raise exception using
+            message = 'Roles {backend_role} and {backend_private_role} must not be '
+                || 'members of each other: the public backend credential would '
+                || 'reach respira_private, or the private one respira_control.';
     end if;
 end
 $$;
@@ -602,6 +677,101 @@ begin
     else
         raise notice
             'Role {backend_private_role} not found; skipping respira_private grants.';
+    end if;
+end
+$$;
+
+-- Verify the outcome, not only the statements. Revokes only remove what was
+-- granted to the role itself; they cannot remove what it reaches through
+-- another role. So every role each credential can act as is checked: the
+-- role itself and every role it is a member of, directly or indirectly,
+-- whether that membership is inherited or usable only through SET ROLE
+-- (pg_has_role MEMBER counts both). has_*_privilege on each of those roles
+-- also counts PUBLIC grants, predefined roles such as pg_read_all_data and
+-- pg_write_all_data, and superuser. Any hit fails the bootstrap.
+--
+-- Public backend credential: no access at all to respira_private, no CREATE
+-- on respira_control, nothing on station_id_seq, and no write of any kind
+-- (table or column level, including REFERENCES and TRIGGER) on the registry,
+-- the catalog or the routing snapshots.
+--
+-- Private backend credential: nothing on respira_control, no CREATE on
+-- respira_private, no write of any kind on a relation in it, and nothing on
+-- a sequence in it. It may only read.
+do $$
+begin
+    if exists (
+        select 1
+        from pg_roles r
+        where pg_has_role(to_regrole('{backend_role}'), r.oid, 'MEMBER')
+          and (
+              has_schema_privilege(r.oid, 'respira_private', 'USAGE, CREATE')
+              or has_schema_privilege(r.oid, 'respira_control', 'CREATE')
+              or has_sequence_privilege(
+                  r.oid, 'respira_control.station_id_seq', 'USAGE, SELECT, UPDATE'
+              )
+              or exists (
+                  select 1
+                  from unnest(array[
+                      'respira_control.station_id_registry'::regclass,
+                      'respira_control.station_catalog'::regclass,
+                      'respira_control.station_routing_run'::regclass,
+                      'respira_control.station_routing'::regclass
+                  ]) as t(rel)
+                  where has_table_privilege(
+                          r.oid, t.rel,
+                          'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'
+                      )
+                     or has_any_column_privilege(
+                          r.oid, t.rel, 'INSERT, UPDATE, REFERENCES'
+                      )
+              )
+          )
+    ) then
+        raise exception using
+            message = 'Role {backend_role}, or a role it can act as (inherited or '
+                || 'through SET ROLE), can reach respira_private or write the '
+                || 'registry, catalog, routing snapshots or station_id_seq: the '
+                || 'public backend credential must not.';
+    end if;
+
+    if exists (
+        select 1
+        from pg_roles r
+        where pg_has_role(to_regrole('{backend_private_role}'), r.oid, 'MEMBER')
+          and (
+              has_schema_privilege(r.oid, 'respira_control', 'USAGE, CREATE')
+              or has_schema_privilege(r.oid, 'respira_private', 'CREATE')
+              or exists (
+                  select 1
+                  from pg_class c
+                  join pg_namespace n on n.oid = c.relnamespace
+                  where n.nspname = 'respira_private'
+                    and (
+                        (
+                            c.relkind in ('r', 'p', 'v', 'm', 'f')
+                            and (
+                                has_table_privilege(
+                                    r.oid, c.oid,
+                                    'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'
+                                )
+                                or has_any_column_privilege(
+                                    r.oid, c.oid, 'INSERT, UPDATE, REFERENCES'
+                                )
+                            )
+                        )
+                        or (
+                            c.relkind = 'S'
+                            and has_sequence_privilege(r.oid, c.oid, 'USAGE, UPDATE')
+                        )
+                    )
+              )
+          )
+    ) then
+        raise exception using
+            message = 'Role {backend_private_role}, or a role it can act as '
+                || '(inherited or through SET ROLE), can do more than read '
+                || 'respira_private: the private backend credential must only read.';
     end if;
 end
 $$;

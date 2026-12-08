@@ -9,6 +9,7 @@ from pipelines.tasks.db import (
     ensure_respira_control,
     ensure_station_overrides_table,
     get_engine,
+    validate_backend_roles,
 )
 
 
@@ -16,6 +17,9 @@ from pipelines.tasks.db import (
 def warehouse_bootstrap() -> None:
     logger = get_run_logger()
     settings = get_settings()
+    # Both role names are interpolated into GRANTs. Check them before any DDL
+    # runs, so a bad setting cannot leave the warehouse half bootstrapped.
+    validate_backend_roles(settings.BACKEND_DB_ROLE, settings.BACKEND_PRIVATE_DB_ROLE)
     engine = get_engine(settings)
 
     try:
