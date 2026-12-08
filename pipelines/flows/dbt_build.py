@@ -42,6 +42,8 @@ def dbt_build() -> None:
 
     engine = get_engine(settings)
     try:
+        # Upstream before downstream: respira_private reads gold's
+        # int_station_id_map, so it is built after gold.
         for project in list_project_configs():
             # Same order as project_pipeline: stations get their registry id
             # before the project's models read int_station_id_map.

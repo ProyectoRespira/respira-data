@@ -48,6 +48,7 @@ help:
 	@echo "  run-canonical-core    dbt run --selector canonical_core"
 	@echo "  run-canonical-silver  dbt run --selector canonical_silver"
 	@echo "  run-project-respira_gold dbt run --selector project_respira_gold"
+	@echo "  run-project-respira_private dbt run --selector project_respira_private (after gold)"
 	@echo ""
 	@echo "Build flows:"
 	@echo "  build             deps + seed + run-all + test"
@@ -180,6 +181,11 @@ run-canonical-silver:
 run-project-respira_gold:
 	$(DBT) "cd dbt && dbt run --target $(TARGET) --selector project_respira_gold"
 
+# respira_private reads gold's int_station_id_map, so build gold first.
+.PHONY: run-project-respira_private
+run-project-respira_private:
+	$(DBT) "cd dbt && dbt run --target $(TARGET) --selector project_respira_private"
+
 # -----------------------
 # Build flows
 # -----------------------
@@ -192,6 +198,8 @@ build-fr: dbt-deps seed-fr
 	$(DBT) "cd dbt && dbt run --target $(TARGET) --selector canonical_full_refresh --full-refresh"
 	$(DBT) "cd dbt && dbt run --target $(TARGET) --selector project_respira_gold"
 	$(DBT) "cd dbt && dbt test --target $(TARGET) --selector project_respira_gold_tests"
+	$(DBT) "cd dbt && dbt run --target $(TARGET) --selector project_respira_private"
+	$(DBT) "cd dbt && dbt test --target $(TARGET) --selector project_respira_private_tests"
 
 # A fast inner-loop option (no deps, no seed) for iteration
 .PHONY: quick

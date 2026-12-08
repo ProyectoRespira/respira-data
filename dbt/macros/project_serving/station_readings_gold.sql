@@ -1,8 +1,17 @@
-{% macro project_serving_station_readings_gold(project_code) -%}
+{#-
+  only_active_stations: gold publishes readings only for stations whose status
+  is 'active', which includes the backoffice hold (is_station_on=inactive).
+  respira_private passes false: a publication hold must not erase institutional
+  history, and with the incremental lookback an hour skipped while a station is
+  held would never be filled in afterwards.
+-#}
+{% macro project_serving_station_readings_gold(project_code, only_active_stations=true) -%}
 with active_air_quality_stations as (
   select id as core_station_id
   from {{ project_ref(project_code, 'int_air_quality_stations') }}
+  {%- if only_active_stations %}
   where status = 'active'
+  {%- endif %}
 ),
 
 base as (

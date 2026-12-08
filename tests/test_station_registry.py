@@ -384,6 +384,11 @@ def test_gold_stations_refuses_to_rebuild_from_an_empty_registry():
     macro = _read("dbt/macros/assert_station_id_registry_not_empty.sql")
 
     assert 'pre_hook="{{ assert_station_id_registry_not_empty() }}"' in stations
+    # respira_private's stations reads the same int_station_id_map.
+    private_stations = _read(
+        "dbt/models/projects/respira_private/serving/respira_private__stations.sql"
+    )
+    assert 'pre_hook="{{ assert_station_id_registry_not_empty() }}"' in private_stations
     assert "from respira_control.station_id_registry" in macro
     assert "raise exception" in macro
 
@@ -474,3 +479,47 @@ def test_dbt_build_syncs_the_inventory_before_the_project_models(monkeypatch):
 def test_initial_load_deployment_never_confirms_an_empty_gold_by_default():
     deployment = _read("pipelines/deployments/station_registry_initial_load.yaml")
     assert "confirm_empty_gold: false" in deployment
+
+
+def test_dbt_build_builds_respira_private_after_gold(monkeypatch):
+    order: list[str] = []
+
+    class _Engine:
+        def dispose(self):
+            order.append("dispose")
+
+    def _run(cmd, cwd, check, capture_output, text):
+        order.append(" ".join(cmd[1:]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dbt_build_module.subprocess, "run", _run)
+    monkeypatch.setattr(
+        dbt_build_module, "get_settings", lambda: SimpleNamespace(DBT_PROJECT_DIR=".")
+    )
+    monkeypatch.setattr(dbt_build_module, "get_engine", lambda _s: _Engine())
+    monkeypatch.setattr(
+        dbt_build_module, "get_run_logger", lambda: logging.getLogger("t")
+    )
+    monkeypatch.setattr(
+        dbt_build_module,
+        "sync_station_inventory",
+        lambda _e, schema_name: (
+            order.append(f"inventory:{schema_name}")
+            or InventorySyncResult(
+                registry=RegistrySyncResult(inventory_count=1),
+                catalog=CatalogSyncResult(station_count=1),
+            )
+        ),
+    )
+    flow_fn = dbt_build_module.dbt_build
+    getattr(flow_fn, "fn", flow_fn)()
+
+    # The registered projects as configured: registry sync, then gold, then
+    # respira_private, which reads gold's int_station_id_map.
+    assert order[-5:] == [
+        "run --selector project_respira_gold_station_inventory",
+        "inventory:respira_gold",
+        "run --selector project_respira_gold",
+        "run --selector project_respira_private",
+        "dispose",
+    ]

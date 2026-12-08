@@ -45,7 +45,7 @@ registry row is left out of gold, and the `relationships` test on
 The same inventory stage runs before the project models in
 `canonical_measurement_backfill` (`run_project_models_after`) and `dbt_build`.
 Paths that run dbt without it (Makefile targets, a manual `dbt run`) are
-covered by a pre-hook on gold `stations`
+covered by a pre-hook on gold `stations` and respira_private `stations`
 (`dbt/macros/assert_station_id_registry_not_empty.sql`): with an empty registry
 the rebuild fails before the table is replaced, instead of emptying it. A
 station new since the last sync is simply left out until the next

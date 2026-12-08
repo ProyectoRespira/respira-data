@@ -421,6 +421,9 @@ def canonical_measurement_backfill(
             logger.info("Finished backfill for data_source_name=%s", data_source_name)
 
         if run_project_models_after:
+            # Incremental project tables (station_readings_gold in gold and
+            # private) only reprocess their last 2 days, so backfilled history
+            # older than that needs a manual full refresh; see pipelines/README.md.
             for project in list_project_configs():
                 # Same order as project_pipeline: a station first seen in the
                 # backfill must have its registry id before the project's

@@ -4,4 +4,4 @@
   incremental_strategy='merge'
 ) }}
 
-{{ project_serving_station_readings_gold('respira_private') }}
+{{ project_serving_station_readings_gold('respira_private', only_active_stations=false) }}

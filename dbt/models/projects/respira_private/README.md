@@ -39,8 +39,19 @@ user creates.
   `private_stations_cover_gold_with_same_ids` fail otherwise.
 - **Same incremental contract.** `station_readings_gold` merges on
   `(station_id, date_localtime)`, so a retried run does not duplicate rows.
-- **Same station shutdowns.** Holds recorded in `respira_webapp.station_overrides`
-  apply here as well.
+- **Readings are not held.** Gold publishes readings only for stations whose
+  status is `active`, which includes backoffice holds recorded in
+  `respira_webapp.station_overrides`. Here `station_readings_gold` keeps every
+  air-quality station's readings regardless of status (the macro's
+  `only_active_stations=false`): a publication hold must not punch a hole in
+  the institution's history. `stations.is_station_on` still reflects the hold.
+- **Only the contract tables live here.** The intermediate views
+  (`respira_private__int_*`) are built in the `intermediate` schema, which has
+  no backend grants, so the private role sees only `regions`, `stations` and
+  `station_readings_gold`.
+- **Backfills.** `station_readings_gold` is incremental with a 2-day lookback,
+  like gold's; history backfilled before that window needs a full refresh of
+  the model in both projects (see `pipelines/README.md`).
 
 ## Running
 
@@ -48,3 +59,17 @@ user creates.
 gold, in the same flow run (`downstream_projects` in
 `pipelines/config/projects.py`). Selectors: `project_respira_private` and
 `project_respira_private_tests`.
+
+The two projects do not block each other:
+
+- Gold's inference runs only after both projects are built, so an ML failure
+  does not leave this project stale.
+- A failure of this project's build does not stop gold's inference.
+- A failed **gold** build skips this project: its only gold parent is
+  `int_station_id_map` (check with `dbt ls --selector project_respira_private
+  --output json`), and after a failed gold build that view may be missing or
+  on an older definition, so the ids published here could disagree with the
+  registry.
+
+Each failure is alerted under its own project, and the flow run fails once
+every independent stage has run.
