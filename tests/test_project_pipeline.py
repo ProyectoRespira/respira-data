@@ -34,6 +34,14 @@ def mock_routing_snapshot():
         yield mock
 
 
+@pytest.fixture(autouse=True)
+def mock_station_inventory_sync():
+    # Covered by tests/test_station_registry.py; here it only has to run
+    # before the snapshot.
+    with patch("pipelines.flows.project_pipeline._sync_station_inventory") as mock:
+        yield mock
+
+
 def _call_flow(flow_or_fn, *args, **kwargs):
     fn = getattr(flow_or_fn, "fn", flow_or_fn)
     return fn(*args, **kwargs)
@@ -51,6 +59,7 @@ def _make_project() -> ProjectConfig:
         inference_results_table="respira_gold.inference_results",
         dbt_seed_selector="project_respira_gold_seed",
         dbt_seed_tests_selector="project_respira_gold_seed_tests",
+        dbt_station_inventory_selector="project_respira_gold_station_inventory",
     )
 
 
@@ -352,9 +361,9 @@ def test_project_pipeline_snapshots_routing_before_the_project_run(
     mock_project_inference,
     mock_notify_flow_failure,
     mock_routing_snapshot,
+    mock_station_inventory_sync,
 ):
     settings = _make_settings()
-    settings.ROUTING_MODE = "enforce"
     engine = MagicMock()
     execution_order: list[str] = []
 
@@ -366,6 +375,9 @@ def test_project_pipeline_snapshots_routing_before_the_project_run(
     )
     mock_get_engine.return_value = engine
     snapshot = mock_routing_snapshot.return_value
+    mock_station_inventory_sync.side_effect = lambda *_args, **_kwargs: (
+        execution_order.append("inventory")
+    )
     mock_routing_snapshot.side_effect = lambda *_args, **_kwargs: (
         execution_order.append("routing") or snapshot
     )
@@ -380,12 +392,11 @@ def test_project_pipeline_snapshots_routing_before_the_project_run(
 
     _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
 
-    # The snapshot reads the catalog, so it is taken after the setup steps and
-    # right before the project's models run.
-    assert execution_order == ["deps", "routing", "run"]
-    # The mode is only recorded for now; it reaches the snapshot unchanged.
+    # The snapshot reads the catalog, so it is taken right after the inventory
+    # sync and before the project's models run.
+    assert execution_order == ["deps", "inventory", "routing", "run"]
     mock_routing_snapshot.assert_called_once_with(
-        engine, flow_run_id="flow-run-1", mode="enforce"
+        engine, flow_run_id="flow-run-1", mode="report"
     )
     mock_dbt_run_selector.assert_called_once_with(
         settings, selector="project_respira_gold", vars_payload=ROUTING_VARS
@@ -453,3 +464,101 @@ def test_project_pipeline_runs_no_project_when_routing_snapshot_fails(
     mock_project_inference.assert_not_called()
     mock_notify_flow_failure.assert_called_once()
     engine.dispose.assert_called_once_with()
+
+
+@pytest.mark.parametrize("mode", ["enforce", "Report", "shadow"])
+@patch("pipelines.flows.project_pipeline.notify_flow_failure")
+@patch("pipelines.flows.project_pipeline.dbt_run_selector")
+@patch("pipelines.flows.project_pipeline.dbt_deps")
+@patch("pipelines.flows.project_pipeline.get_project_config")
+@patch("pipelines.flows.project_pipeline.get_settings")
+@patch("pipelines.flows.project_pipeline.get_engine")
+@patch("pipelines.flows.project_pipeline.ensure_ops_audit_tables")
+@patch("pipelines.flows.project_pipeline.get_flow_context")
+@patch("pipelines.flows.project_pipeline._git_sha")
+def test_project_pipeline_rejects_an_unsupported_routing_mode_before_any_dbt_call(
+    mock_git_sha,
+    mock_flow_context,
+    mock_ensure_ops,
+    mock_get_engine,
+    mock_get_settings,
+    mock_get_project,
+    mock_dbt_deps,
+    mock_dbt_run_selector,
+    mock_notify_flow_failure,
+    mode,
+    mock_routing_snapshot,
+    mock_station_inventory_sync,
+):
+    settings = _make_settings()
+    settings.ROUTING_MODE = mode
+    mock_flow_context.return_value = {"flow_run_id": "flow-run-1"}
+    mock_get_settings.return_value = settings
+    mock_get_project.return_value = _make_project()
+
+    with pytest.raises(ValueError, match="ROUTING_MODE"):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    mock_dbt_deps.assert_not_called()
+    mock_station_inventory_sync.assert_not_called()
+    mock_routing_snapshot.assert_not_called()
+    mock_dbt_run_selector.assert_not_called()
+    mock_notify_flow_failure.assert_called_once()
+
+
+@patch("pipelines.flows.project_pipeline.notify_flow_failure")
+@patch("pipelines.flows.project_pipeline.persist_dbt_audit")
+@patch("pipelines.flows.project_pipeline._summary_from_result")
+@patch("pipelines.flows.project_pipeline.dbt_test_selector")
+@patch("pipelines.flows.project_pipeline.dbt_run_selector")
+@patch("pipelines.flows.project_pipeline.dbt_deps")
+@patch("pipelines.flows.project_pipeline.get_project_config")
+@patch("pipelines.flows.project_pipeline.get_settings")
+@patch("pipelines.flows.project_pipeline.get_engine")
+@patch("pipelines.flows.project_pipeline.ensure_ops_audit_tables")
+@patch("pipelines.flows.project_pipeline.get_flow_context")
+@patch("pipelines.flows.project_pipeline._git_sha")
+def test_project_without_station_inventory_takes_no_routing_snapshot(
+    mock_git_sha,
+    mock_flow_context,
+    mock_ensure_ops,
+    mock_get_engine,
+    mock_get_settings,
+    mock_get_project,
+    mock_dbt_deps,
+    mock_dbt_run_selector,
+    mock_dbt_test_selector,
+    mock_summary_from_result,
+    mock_persist_dbt_audit,
+    mock_notify_flow_failure,
+    mock_routing_snapshot,
+    mock_station_inventory_sync,
+):
+    settings = _make_settings()
+    mock_flow_context.return_value = {"flow_run_id": "flow-run-1"}
+    mock_get_settings.return_value = settings
+    mock_get_project.return_value = replace(
+        _make_project(),
+        dbt_seed_selector=None,
+        dbt_seed_tests_selector=None,
+        dbt_station_inventory_selector=None,
+        inference_enabled=False,
+    )
+    mock_dbt_deps.return_value = _make_result("success", "dbt deps")
+    mock_dbt_run_selector.return_value = _make_result("success", "dbt run")
+    mock_dbt_test_selector.return_value = _make_result("success", "dbt test")
+    mock_summary_from_result.return_value = {"tests_failed": 0, "tests_passed": 1}
+
+    _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    # The snapshot reads the station catalog that only the inventory sync keeps
+    # current, so a project without one routes nothing.
+    mock_station_inventory_sync.assert_not_called()
+    mock_routing_snapshot.assert_not_called()
+    mock_dbt_run_selector.assert_called_once_with(
+        settings, selector="project_respira_gold", vars_payload=None
+    )
+    mock_dbt_test_selector.assert_called_once_with(
+        settings, selector="project_respira_gold_tests", vars_payload=None
+    )
+    mock_notify_flow_failure.assert_not_called()

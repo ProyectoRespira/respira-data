@@ -1,6 +1,6 @@
 """Per-run station routing snapshot (respira_control.station_routing).
 
-Before any dbt project runs, the project pipeline freezes the publication
+Before the project's main models run, the project pipeline freezes the publication
 decision of every catalogued station into an immutable snapshot keyed by the
 Prefect flow run id. Projects receive that id as the ``routing_run_id`` dbt var
 and route stations from the snapshot only, never from the live policy tables:
@@ -8,12 +8,23 @@ an Admin change made while a run is in flight therefore lands in the next
 snapshot instead of splitting one run between two decisions.
 
 ``ROUTING_MODE=report`` writes and reports the snapshot without changing any
-project output. ``enforce`` is only recorded on the run row for now; the models
-that act on it come later.
+project output. ``enforce`` is rejected until the models that act on it exist
+(DATA 06): recording it earlier would claim on station_routing_run that gold
+was reconciled when it was not.
 
-Anything that makes the decision untrustworthy fails the flow before a project
-runs: control unreadable, duplicate codes or ids, invalid policies, or a public
-station policy for a code the catalog does not know.
+Anything that makes the decision untrustworthy fails the flow before the
+project's main models run: control unreadable, duplicate codes or ids, invalid
+policies, or a public station policy for a code the catalog does not know. The
+project's seeds and the station inventory sync (registry and catalog) have
+already run by then.
+
+Station policies have no foreign key to the catalog, and the two directions are
+treated differently on purpose. A private policy for a code not yet in the
+catalog is fine: it simply has no row in effective_station_policy until the
+station appears, and the station is private either way. A public policy for a
+code missing from the catalog fails the flow: it is most likely a typo, and
+routing would otherwise ignore it while the operator believes the station is
+published.
 
 Logs, errors and the Prefect artifact carry counts only. Codes, coordinates and
 measurements of private stations must never reach Prefect; the one exception is
@@ -31,9 +42,9 @@ from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
 
 from pipelines.compat import get_run_logger, task
+from pipelines.tasks.db_errors import DATABASE_ERRORS, describe_database_error
 
 NO_CACHE: Any | None
 try:
@@ -44,6 +55,9 @@ else:
     NO_CACHE = _PREFECT_NO_CACHE
 
 ROUTING_MODES = ("report", "enforce")
+# Modes project_pipeline accepts today. "enforce" joins once DATA 06 makes the
+# gold models act on the snapshot.
+SUPPORTED_ROUTING_MODES = ("report",)
 DECISION_SOURCES = frozenset({"station", "source", "default"})
 ROUTING_RUN_ID_VAR = "routing_run_id"
 ARTIFACT_KEY = "station-routing-snapshot"
@@ -57,6 +71,35 @@ _EXISTING_RUN_SQL = text(
     select mode, public_count, private_count, default_private_count
     from respira_control.station_routing_run
     where run_id = :run_id
+    """
+)
+
+# A Prefect retry reuses the snapshot of its first attempt, but the inventory
+# sync runs again before it and may have registered or retired stations since.
+# Counts only: the codes themselves must not reach the logs.
+_REUSED_SNAPSHOT_DRIFT_SQL = text(
+    """
+    select
+        (
+            select count(*)
+            from respira_control.effective_station_policy as e
+            where not exists (
+                select 1
+                from respira_control.station_routing as r
+                where r.run_id = :run_id
+                  and r.station_code = e.station_code
+            )
+        ) as stations_added,
+        (
+            select count(*)
+            from respira_control.station_routing as r
+            where r.run_id = :run_id
+              and not exists (
+                  select 1
+                  from respira_control.effective_station_policy as e
+                  where e.station_code = r.station_code
+              )
+        ) as stations_removed
     """
 )
 
@@ -133,6 +176,15 @@ class RoutingSnapshot:
     # Private only because no station or source policy made a decision.
     default_private_count: int
     reused: bool = False
+    # Only set on a reused snapshot: catalog stations missing from it, and
+    # snapshot stations no longer in the catalog. The run still routes by the
+    # snapshot; a station missing from it is treated as private.
+    stations_added_since: int = 0
+    stations_removed_since: int = 0
+
+    @property
+    def has_drift(self) -> bool:
+        return bool(self.stations_added_since or self.stations_removed_since)
 
     @property
     def station_count(self) -> int:
@@ -153,6 +205,12 @@ def validate_routing_mode(mode: str) -> str:
     if mode not in ROUTING_MODES:
         raise ValueError(
             f"ROUTING_MODE must be one of {', '.join(ROUTING_MODES)}, got {mode!r}."
+        )
+    if mode not in SUPPORTED_ROUTING_MODES:
+        raise ValueError(
+            f"ROUTING_MODE={mode!r} is not supported yet: no model acts on the "
+            "snapshot until DATA 06, so the run would record a reconciliation "
+            "that never happened. Use 'report'."
         )
     return mode
 
@@ -232,7 +290,7 @@ def validate_decisions(
 
     if problems:
         raise RoutingSnapshotError(
-            "Station routing snapshot rejected; no project was run: "
+            "Station routing snapshot rejected; the project's models were not run: "
             + "; ".join(problems)
         )
 
@@ -260,12 +318,22 @@ def count_decisions(decisions: Iterable[StationDecision]) -> tuple[int, int, int
     return public, private, default_private
 
 
-def _describe_database_error(exc: SQLAlchemyError) -> str:
-    # str(exc) carries the bound parameters, i.e. station codes. The driver's
-    # first message line names the relation or constraint without the values.
-    original = getattr(exc, "orig", None)
-    message = str(original) if original is not None else type(exc).__name__
-    return message.strip().splitlines()[0] if message.strip() else type(exc).__name__
+def _reused_snapshot(connection, run_id: str, existing) -> RoutingSnapshot:
+    drift = (
+        connection.execute(_REUSED_SNAPSHOT_DRIFT_SQL, {"run_id": run_id})
+        .mappings()
+        .first()
+    ) or {}
+    return RoutingSnapshot(
+        run_id=run_id,
+        mode=existing["mode"],
+        public_count=existing["public_count"],
+        private_count=existing["private_count"],
+        default_private_count=existing["default_private_count"],
+        reused=True,
+        stations_added_since=int(drift.get("stations_added") or 0),
+        stations_removed_since=int(drift.get("stations_removed") or 0),
+    )
 
 
 def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingSnapshot:
@@ -275,8 +343,15 @@ def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingS
     state, so the snapshot is internally consistent even while Admin writes.
     A run that already has a snapshot (Prefect retry of the same flow run)
     reuses it: the snapshot is immutable and the retry must route the same way.
+    It was validated when it was taken; the reuse only reports how far the
+    catalog has moved since, so the operator can tell.
+
+    Database errors are re-raised outside the ``except`` block, so neither
+    ``__cause__`` nor ``__context__`` keeps the SQLAlchemy error and its bound
+    parameters.
     """
     validate_routing_mode(mode)
+    database_error: str | None = None
     try:
         with engine.connect() as connection:
             connection = connection.execution_options(isolation_level="REPEATABLE READ")
@@ -287,14 +362,7 @@ def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingS
                     .first()
                 )
                 if existing is not None:
-                    return RoutingSnapshot(
-                        run_id=run_id,
-                        mode=existing["mode"],
-                        public_count=existing["public_count"],
-                        private_count=existing["private_count"],
-                        default_private_count=existing["default_private_count"],
-                        reused=True,
-                    )
+                    return _reused_snapshot(connection, run_id, existing)
 
                 rows = connection.execute(_EFFECTIVE_POLICY_SQL).mappings().all()
                 unknown_public_codes = list(
@@ -327,12 +395,18 @@ def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingS
                         for decision in decisions
                     ],
                 )
-    except SQLAlchemyError as exc:
-        # Not chained: the traceback would print the bound station codes.
+    except DATABASE_ERRORS as exc:
+        # Class, SQLSTATE, constraint and relation only: str(exc) carries the
+        # bound station codes and the driver's message can quote one.
+        database_error = describe_database_error(exc)
+
+    if database_error is not None:
+        # Raised here, outside the except block: the traceback must not chain
+        # to the original error, which prints the bound station codes.
         raise RoutingSnapshotError(
             "Unable to read or write respira_control for the station routing "
-            f"snapshot; no project was run: {_describe_database_error(exc)}"
-        ) from None
+            f"snapshot; the project's models were not run: {database_error}"
+        )
 
     return RoutingSnapshot(
         run_id=run_id,
@@ -345,6 +419,15 @@ def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingS
 
 def _snapshot_markdown(snapshot: RoutingSnapshot) -> str:
     origin = "reused from an earlier attempt" if snapshot.reused else "created"
+    drift: list[str] = []
+    if snapshot.has_drift:
+        drift = [
+            "",
+            f"Since the snapshot was taken, {snapshot.stations_added_since} "
+            f"station(s) joined the catalog and {snapshot.stations_removed_since} "
+            "left it. This run still routes by the snapshot; stations missing "
+            "from it are private.",
+        ]
     return "\n".join(
         [
             "# Station routing snapshot",
@@ -357,6 +440,7 @@ def _snapshot_markdown(snapshot: RoutingSnapshot) -> str:
             f"| {snapshot.private_count} | {snapshot.default_private_count} |",
             "",
             "Private includes default-private (no station or source policy).",
+            *drift,
         ]
     )
 
@@ -400,5 +484,14 @@ def snapshot_station_routing(
         snapshot.private_count,
         snapshot.default_private_count,
     )
+    if snapshot.has_drift:
+        logger.warning(
+            "Reused routing snapshot run_id=%s is behind the catalog: "
+            "stations_added=%d stations_removed=%d. This run routes by the "
+            "snapshot; stations missing from it are private until the next run.",
+            snapshot.run_id,
+            snapshot.stations_added_since,
+            snapshot.stations_removed_since,
+        )
     _publish_artifact(snapshot, logger)
     return snapshot

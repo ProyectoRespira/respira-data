@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 from urllib.parse import quote_plus
 
 from pydantic import PositiveInt
@@ -28,9 +27,11 @@ class RuntimeSettings(BaseSettings):
     BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
 
     # How project runs act on the per-run station routing snapshot. "report"
-    # writes and reports it without changing outputs; "enforce" is recorded on
-    # the snapshot but no model acts on it yet.
-    ROUTING_MODE: Literal["report", "enforce"] = "report"
+    # writes and reports it without changing outputs; "enforce" is rejected
+    # until DATA 06. Validated by project_pipeline only
+    # (pipelines.tasks.routing.validate_routing_mode), so a typo here does not
+    # break the flows that never read it.
+    ROUTING_MODE: str = "report"
 
     DBT_PROJECT_DIR: str = str(REPO_ROOT / "dbt")
     DBT_PROFILES_DIR: str = str(REPO_ROOT / "dbt")

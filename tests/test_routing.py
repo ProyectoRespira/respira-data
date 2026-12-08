@@ -69,10 +69,11 @@ def _valid_rows() -> list[dict]:
 class _FakeConnection:
     """Answers the snapshot's queries by statement and records the inserts."""
 
-    def __init__(self, rows, unknown_public_codes=(), existing_run=None):
+    def __init__(self, rows, unknown_public_codes=(), existing_run=None, drift=None):
         self.rows = rows
         self.unknown_public_codes = list(unknown_public_codes)
         self.existing_run = existing_run
+        self.drift = drift or {"stations_added": 0, "stations_removed": 0}
         self.inserts: list[tuple[str, object]] = []
         self.isolation_level: str | None = None
         self.committed = False
@@ -98,6 +99,9 @@ class _FakeConnection:
         result = MagicMock()
         if statement is routing._EXISTING_RUN_SQL:
             result.mappings.return_value.first.return_value = self.existing_run
+        elif statement is routing._REUSED_SNAPSHOT_DRIFT_SQL:
+            assert params == {"run_id": "flow-run-1"}
+            result.mappings.return_value.first.return_value = self.drift
         elif statement is routing._EFFECTIVE_POLICY_SQL:
             result.mappings.return_value.all.return_value = self.rows
         elif statement is routing._UNKNOWN_PUBLIC_CODES_SQL:
@@ -172,7 +176,7 @@ def test_invalid_rows_reject_the_snapshot_without_naming_stations(rows, expected
 
     message = str(exc_info.value)
     assert expected in message
-    assert "no project was run" in message
+    assert "the project's models were not run" in message
     assert "PRIV-SECRET" not in message
 
 
@@ -266,13 +270,66 @@ def test_retried_flow_run_reuses_its_snapshot_instead_of_rereading_policy():
     )
 
     snapshot = take_routing_snapshot(
-        _engine_for(connection), run_id="flow-run-1", mode="enforce"
+        _engine_for(connection), run_id="flow-run-1", mode="report"
     )
 
     assert snapshot.reused is True
     assert snapshot.mode == "report"
     assert (snapshot.public_count, snapshot.private_count) == (5, 4)
+    assert snapshot.has_drift is False
     assert connection.inserts == []
+
+
+def test_reused_snapshot_reports_how_far_the_catalog_moved(caplog):
+    connection = _FakeConnection(
+        rows=[],
+        existing_run={
+            "mode": "report",
+            "public_count": 2,
+            "private_count": 2,
+            "default_private_count": 1,
+        },
+        drift={"stations_added": 1, "stations_removed": 2},
+    )
+
+    logger = logging.getLogger("test-routing-drift")
+    with (
+        patch.object(routing, "_publish_artifact"),
+        patch.object(routing, "get_run_logger", return_value=logger),
+        caplog.at_level("WARNING", logger="test-routing-drift"),
+    ):
+        snapshot = getattr(
+            routing.snapshot_station_routing, "fn", routing.snapshot_station_routing
+        )(_engine_for(connection), flow_run_id="flow-run-1", mode="report")
+
+    # The retry still routes by its first snapshot; it only says so.
+    assert snapshot.reused is True
+    assert (snapshot.stations_added_since, snapshot.stations_removed_since) == (1, 2)
+    assert connection.inserts == []
+    assert "stations_added=1 stations_removed=2" in caplog.text
+    markdown = routing._snapshot_markdown(snapshot)
+    assert "1 station(s) joined the catalog and 2 left it" in markdown
+
+
+class _DriverError(Exception):
+    """Stands in for a psycopg error: class name, SQLSTATE and diagnostics."""
+
+    def __init__(self, message, *, sqlstate=None, constraint=None, table=None):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.diag = MagicMock(
+            constraint_name=constraint,
+            schema_name="respira_control" if table else None,
+            table_name=table,
+        )
+
+
+class UndefinedTable(_DriverError):
+    pass
+
+
+class InvalidTextRepresentation(_DriverError):
+    pass
 
 
 def test_unreadable_control_fails_without_leaking_bound_parameters():
@@ -286,11 +343,44 @@ def test_unreadable_control_fails_without_leaking_bound_parameters():
 
     message = str(exc_info.value)
     assert "Unable to read or write respira_control" in message
-    assert "connection refused" in message
     assert "PRIV-SECRET" not in message
-    # Not chained: Prefect would print the original error, parameters included.
+    # Neither chained nor carried as context: Prefect would print the original
+    # error, parameters included.
     assert exc_info.value.__cause__ is None
-    assert exc_info.value.__suppress_context__ is True
+    assert exc_info.value.__context__ is None
+
+
+def test_database_error_message_drops_the_values_the_driver_quotes():
+    connection = _FakeConnection(_valid_rows())
+
+    def _bad_cast(statement, params=None):
+        if statement is routing._EXISTING_RUN_SQL:
+            return MagicMock(**{"mappings.return_value.first.return_value": None})
+        raise ProgrammingError(
+            statement,
+            params,
+            InvalidTextRepresentation(
+                'invalid input syntax for type bigint: "PRIV-SECRET-9"',
+                sqlstate="22P02",
+                constraint="station_routing_station_fk",
+                table="station_routing",
+            ),
+        )
+
+    connection.execute = _bad_cast
+
+    with pytest.raises(RoutingSnapshotError) as exc_info:
+        take_routing_snapshot(_engine_for(connection), run_id="r", mode="report")
+
+    message = str(exc_info.value)
+    assert "PRIV-SECRET" not in message
+    assert "invalid input syntax" not in message
+    assert (
+        "InvalidTextRepresentation, SQLSTATE 22P02, "
+        "constraint station_routing_station_fk, "
+        "relation respira_control.station_routing"
+    ) in message
+    assert exc_info.value.__context__ is None
 
 
 def test_missing_control_relation_fails_the_snapshot():
@@ -301,25 +391,33 @@ def test_missing_control_relation_fails_the_snapshot():
             raise ProgrammingError(
                 statement,
                 params,
-                Exception(
-                    'relation "respira_control.station_routing_run" does not exist'
+                UndefinedTable(
+                    'relation "respira_control.station_routing_run" does not exist',
+                    sqlstate="42P01",
                 ),
             )
         raise AssertionError("nothing else may run")
 
     connection.execute = _missing_view
 
-    with pytest.raises(RoutingSnapshotError, match="does not exist"):
+    with pytest.raises(RoutingSnapshotError, match="UndefinedTable, SQLSTATE 42P01"):
         take_routing_snapshot(_engine_for(connection), run_id="r", mode="report")
 
 
-def test_unknown_mode_is_rejected_before_touching_the_database():
+@pytest.mark.parametrize("mode", ["shadow", "Report", "enforce"])
+def test_unsupported_mode_is_rejected_before_touching_the_database(mode):
     engine = MagicMock()
 
     with pytest.raises(ValueError, match="ROUTING_MODE"):
-        take_routing_snapshot(engine, run_id="r", mode="shadow")
+        take_routing_snapshot(engine, run_id="r", mode=mode)
 
     engine.connect.assert_not_called()
+
+
+def test_enforce_is_rejected_until_the_models_act_on_it():
+    with pytest.raises(ValueError, match="DATA 06"):
+        routing.validate_routing_mode("enforce")
+    assert routing.validate_routing_mode("report") == "report"
 
 
 def test_task_reports_counts_only(caplog):

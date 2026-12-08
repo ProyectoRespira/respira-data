@@ -26,7 +26,7 @@ from pipelines.tasks.gates import (
     should_alert_on_tests,
 )
 from pipelines.tasks.notifications import notify_dbt_tests_failed, notify_flow_failure
-from pipelines.tasks.routing import snapshot_station_routing
+from pipelines.tasks.routing import snapshot_station_routing, validate_routing_mode
 from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +99,9 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
     )
 
     try:
+        # Checked before any dbt call, so a bad value changes nothing.
+        routing_mode = validate_routing_mode(settings.ROUTING_MODE)
+
         deps_result = dbt_deps(settings)
         deps_summary = _summary_from_result(deps_result)
         persist_dbt_audit(engine, deps_result, deps_summary, ctx)
@@ -126,17 +129,21 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
                 f"dbt project seed tests failed for {project.project_code}",
             )
 
+        dbt_vars: dict[str, object] | None = None
         if project.dbt_station_inventory_selector:
             _sync_station_inventory(settings, engine, project, ctx, logger)
 
-        # Frozen after the registry and catalog are current and before the
-        # project's models run; every dbt call below routes stations from this
-        # snapshot only, and policy changes made meanwhile apply to the next
-        # run. A failure here stops the run before any project output changes.
-        routing = snapshot_station_routing(
-            engine, flow_run_id=ctx.get("flow_run_id"), mode=settings.ROUTING_MODE
-        )
-        dbt_vars = routing.dbt_vars()
+            # Frozen right after the registry and catalog are made current and
+            # before the project's main models run; every dbt call below routes
+            # stations from this snapshot only, and policy changes made
+            # meanwhile apply to the next run. Only projects that keep the
+            # station inventory take one: the snapshot reads that catalog.
+            # A failure here stops the run before the main models, but the
+            # seeds and the inventory sync above have already run.
+            routing = snapshot_station_routing(
+                engine, flow_run_id=ctx.get("flow_run_id"), mode=routing_mode
+            )
+            dbt_vars = routing.dbt_vars()
 
         project_result = dbt_run_selector(
             settings, selector=project.dbt_selector, vars_payload=dbt_vars

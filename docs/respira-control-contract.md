@@ -163,6 +163,14 @@ applied. The bootstrap adds that constraint to an existing table too
 (`NOT VALID`, then validated), so a stored row that breaks it fails the
 bootstrap.
 
+The project pipeline writes one snapshot per flow run
+(`pipelines/tasks/routing.py`, DATA 04) and validates it first. Among other
+checks, a **public** `station_publication_policy` row whose code is missing
+from `station_catalog` fails the flow on purpose and the error names the code:
+it is most likely a typo, and the station the operator meant would stay
+unpublished without anyone noticing. A **private** policy for a code not yet
+in the catalog is accepted; it takes effect once the station appears.
+
 ### `effective_station_policy`
 
 A view (DATA 03) that `warehouse_bootstrap` creates or replaces from
