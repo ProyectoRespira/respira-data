@@ -13,3 +13,4 @@ dwpt,Dew Point,°C,float,meteorology
 coco,Weather Condition Code,,float,meteorology
 co2,CO2,ppm,float,air_quality
 tvoc_index,TVOC Index,,float,air_quality
+nox_index,NOx Index,,float,air_quality

@@ -18,7 +18,9 @@ regardless of that marker. A successful run marks the selected queue scope only
 after silver publish, stream-state refresh, and both row-expansion and
 values-to-fact smoke tests pass.
 
-Value forward-fill uses:
+Value forward-fill applies only to variables whose rule in
+`seeds/variable_rules.csv` sets `allow_null=true`. With `allow_null=false`
+(`co2`, `tvoc_index`, `nox_index`) a missing value is dropped instead. It uses:
 
 - `ops.measurement_stream_state` for normal open-ended processing;
 - the latest published silver row before a bounded historical window; and
