@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from pipelines.tasks import db
@@ -50,13 +52,14 @@ def _ensure_respira_control(engine, role: str) -> None:
 
 
 @pytest.fixture()
-def engine():
+def unseeded_engine():
     eng = create_engine(DSN)
     with eng.begin() as conn:
         conn.execute(text("drop schema if exists respira_control cascade"))
         conn.execute(text(f"drop schema if exists {GOLD} cascade"))
     _ensure_respira_control(eng, "registry_test_missing_role")
     db.ensure_respira_control_views(eng, backend_role="registry_test_missing_role")
+    db.ensure_station_registry_seed_table(eng)
     with eng.begin() as conn:
         conn.execute(text(f"create schema {GOLD}"))
         conn.execute(
@@ -101,6 +104,16 @@ def engine():
             conn.execute(text(f"drop schema if exists {GOLD} cascade"))
             conn.execute(text("drop schema if exists respira_control cascade"))
         eng.dispose()
+
+
+@pytest.fixture()
+def engine(unseeded_engine):
+    """A registry seeded the way a fresh environment is: empty gold, confirmed."""
+    with unseeded_engine.begin() as conn:
+        registry_mod.load_station_registry_from_gold(
+            conn, schema_name=GOLD, dry_run=False, confirm_empty_gold=True
+        )
+    return unseeded_engine
 
 
 def _set_inventory(engine, rows) -> None:
@@ -205,13 +218,39 @@ def test_empty_inventory_is_refused_and_retires_nothing(engine):
     assert _registry(engine)["A"][1] is False
 
 
-def test_sync_refuses_to_number_stations_before_the_initial_load(engine):
-    with engine.begin() as conn:
-        conn.execute(text(f"insert into {GOLD}.stations values (40, 'A')"))
+def test_database_error_names_no_bound_code_and_chains_nothing(engine):
+    # Too long for station_id_registry.station_code varchar(255): the insert
+    # fails with a DataError whose parameters hold the code.
+    private_code = "PRIV-SECRET-" + "x" * 300
+    _set_inventory(engine, {private_code: ["a"]})
+
+    with pytest.raises(registry_mod.StationInventoryError) as exc_info:
+        registry_mod.sync_station_inventory(engine, schema_name=GOLD)
+
+    error = exc_info.value
+    assert "SQLSTATE 22001" in str(error)
+    assert "PRIV-SECRET" not in str(error)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert _registry(engine) == {}
+
+
+@pytest.mark.parametrize("gold_has_rows", [True, False])
+def test_sync_refuses_to_number_stations_before_the_initial_load(
+    unseeded_engine, gold_has_rows
+):
+    # An empty gold no longer counts as "nothing to preserve": only the seed
+    # row written by the initial load lets the sync assign ids.
+    engine = unseeded_engine
+    if gold_has_rows:
+        with engine.begin() as conn:
+            conn.execute(text(f"insert into {GOLD}.stations values (40, 'A')"))
     _set_inventory(engine, {"A": ["a"]})
 
     with pytest.raises(RuntimeError, match="station_registry_initial_load"):
         _sync(engine)
+    with pytest.raises(RuntimeError, match="station_registry_initial_load"):
+        registry_mod.sync_station_inventory(engine, schema_name=GOLD)
     assert _registry(engine) == {}
 
 
@@ -282,11 +321,22 @@ def test_concurrent_pipeline_syncs_serialize_and_agree(engine):
 # --------------------------------------------------------------------------
 
 
-def _load(engine, *, dry_run):
+def _load(engine, *, dry_run, **kwargs):
     with engine.begin() as conn:
         return registry_mod.load_station_registry_from_gold(
-            conn, schema_name=GOLD, dry_run=dry_run
+            conn, schema_name=GOLD, dry_run=dry_run, **kwargs
         )
+
+
+def _seed_row(engine):
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "select pairs_loaded, empty_gold_confirmed, next_station_id "
+                "from respira_control.station_id_registry_seed"
+            )
+        ).one_or_none()
+    return tuple(row) if row else None
 
 
 def _set_gold_stations(engine, pairs) -> None:
@@ -299,21 +349,28 @@ def _set_gold_stations(engine, pairs) -> None:
             )
 
 
-def test_initial_load_dry_run_reports_without_writing(engine):
+def test_initial_load_dry_run_reports_without_writing(unseeded_engine):
+    engine = unseeded_engine
     _set_gold_stations(engine, [("A", 3), ("B", 17)])
 
     result = _load(engine, dry_run=True)
 
     assert result.plan.to_insert == (("A", 3), ("B", 17))
+    assert result.max_id_in_use == 17
     assert _registry(engine) == {}
+    assert _seed_row(engine) is None
 
 
-def test_initial_load_keeps_current_ids_and_moves_the_sequence_past_them(engine):
+def test_initial_load_keeps_current_ids_and_moves_the_sequence_past_them(
+    unseeded_engine,
+):
+    engine = unseeded_engine
     _set_gold_stations(engine, [("A", 3), ("B", 17)])
 
     result = _load(engine, dry_run=False)
     assert result.next_station_id == 18
     assert _registry(engine) == {"A": (3, False), "B": (17, False)}
+    assert _seed_row(engine) == (2, False, 18)
 
     # The pipeline takes over: known stations keep their ids, a new one
     # continues after the largest loaded id.
@@ -324,10 +381,84 @@ def test_initial_load_keeps_current_ids_and_moves_the_sequence_past_them(engine)
     assert registry["B"][0] == 17
     assert registry["C"][0] == 18
 
-    # Rerunning the load afterwards is a no-op and never moves ids back.
+    # Rerunning the load afterwards is a no-op and never moves ids back. The
+    # original seed record is kept.
     again = _load(engine, dry_run=False)
     assert again.plan.to_insert == ()
     assert again.next_station_id == 19
+    assert _seed_row(engine) == (2, False, 18)
+
+
+@pytest.mark.parametrize("gold_exists", [True, False])
+def test_initial_load_refuses_an_empty_gold_unless_confirmed(
+    unseeded_engine, gold_exists
+):
+    engine = unseeded_engine
+    if not gold_exists:
+        with engine.begin() as conn:
+            conn.execute(text(f"drop table {GOLD}.stations"))
+
+    for dry_run in (True, False):
+        with pytest.raises(RuntimeError, match="missing or empty"):
+            _load(engine, dry_run=dry_run)
+    assert _seed_row(engine) is None
+
+    result = _load(engine, dry_run=False, confirm_empty_gold=True)
+    assert result.plan.to_insert == ()
+    assert _seed_row(engine) == (0, True, 1)
+
+
+def test_initial_load_refuses_confirm_empty_gold_when_gold_has_rows(unseeded_engine):
+    engine = unseeded_engine
+    _set_gold_stations(engine, [("A", 3)])
+
+    with pytest.raises(RuntimeError, match="confirm_empty_gold=True but"):
+        _load(engine, dry_run=False, confirm_empty_gold=True)
+    assert _registry(engine) == {}
+    assert _seed_row(engine) is None
+
+
+def test_initial_load_moves_the_sequence_past_ids_old_rows_still_use(
+    unseeded_engine,
+):
+    """Old row_number() ids above today's largest may survive in gold history."""
+    engine = unseeded_engine
+    _set_gold_stations(engine, [("A", 1), ("B", 2)])
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                f"create table {GOLD}.station_readings_gold "
+                "(station_id bigint, date_localtime timestamp)"
+            )
+        )
+        conn.execute(
+            text(f"insert into {GOLD}.station_readings_gold values (30, now())")
+        )
+        conn.execute(text(f"create table {GOLD}.inference_results (station_id bigint)"))
+        conn.execute(text(f"insert into {GOLD}.inference_results values (12)"))
+
+    result = _load(engine, dry_run=False)
+    assert result.max_id_in_use == 30
+    assert result.next_station_id == 31
+
+    _set_inventory(engine, {"A": ["a"], "B": ["a"], "C": ["a"]})
+    _sync(engine)
+    assert _registry(engine)["C"][0] == 31
+
+
+def test_initial_load_honours_an_explicit_floor_for_webapp_only_ids(unseeded_engine):
+    engine = unseeded_engine
+    _set_gold_stations(engine, [("A", 1)])
+
+    with pytest.raises(ValueError):
+        _load(engine, dry_run=True, min_next_station_id=0)
+
+    result = _load(engine, dry_run=False, min_next_station_id=100)
+    assert result.next_station_id == 100
+
+    # A lower floor on a rerun never moves the sequence back.
+    again = _load(engine, dry_run=False, min_next_station_id=5)
+    assert again.next_station_id == 100
 
 
 @pytest.mark.parametrize(
@@ -340,8 +471,9 @@ def test_initial_load_keeps_current_ids_and_moves_the_sequence_past_them(engine)
     ],
 )
 def test_initial_load_aborts_on_ambiguity_and_writes_nothing(
-    engine, gold, registered, fragment
+    unseeded_engine, gold, registered, fragment
 ):
+    engine = unseeded_engine
     if registered:
         with engine.begin() as conn:
             for code, sid in registered:
@@ -360,6 +492,7 @@ def test_initial_load_aborts_on_ambiguity_and_writes_nothing(
             _load(engine, dry_run=dry_run)
 
     assert _registry(engine) == before
+    assert _seed_row(engine) is None
 
 
 # --------------------------------------------------------------------------
@@ -410,9 +543,105 @@ def test_catalog_sync_refuses_a_station_without_registry_id(engine):
     # A station shows up without the registry sync having run.
     _set_inventory(engine, {"A": ["a"], "NEW": ["a"]})
 
-    with pytest.raises(RuntimeError, match="NEW"):
+    with pytest.raises(RuntimeError, match="1 catalog station") as excinfo:
         registry_mod.sync_station_catalog(engine, schema_name=GOLD)
+    # Counts only: the message reaches Prefect and Slack.
+    assert "NEW" not in str(excinfo.value)
     assert set(_catalog(engine)) == {"A"}
+
+
+def test_inventory_sync_sees_one_snapshot_taken_after_the_registry_lock(engine):
+    """A station committed while the sync waits is in both registry and catalog.
+
+    Before, the registry and catalog synced in separate transactions over live
+    views: a station committed between them failed the run.
+    """
+    _refresh(engine, {"A": ["a"]})
+
+    blocker = engine.connect()
+    blocker_trans = blocker.begin()
+    try:
+        blocker.execute(
+            text(
+                "lock table respira_control.station_id_registry "
+                "in share row exclusive mode"
+            )
+        )
+        thread, outcome = _run_in_thread(
+            lambda: registry_mod.sync_station_inventory(engine, schema_name=GOLD)
+        )
+        time.sleep(0.5)
+        assert thread.is_alive()
+        # Canonical commits a new station while the sync waits for the lock.
+        _set_inventory(engine, {"A": ["a"], "NEW": ["a"]})
+        blocker_trans.commit()
+        thread.join(timeout=20)
+    finally:
+        blocker.close()
+
+    assert "error" not in outcome, outcome.get("error")
+    result = outcome["value"]
+    assert result.registry.assigned == ("NEW",)
+    assert result.catalog.station_count == 2
+    assert _catalog(engine)["NEW"]["station_id"] == _registry(engine)["NEW"][0]
+
+
+def test_station_committed_between_the_two_syncs_waits_for_the_next_run(
+    engine, monkeypatch
+):
+    """The race the review found: canonical commits between registry and catalog."""
+    _refresh(engine, {"A": ["a"]})
+    original = registry_mod.sync_station_catalog_on_connection
+
+    def _commit_new_station_first(connection, *, schema_name):
+        _set_inventory(engine, {"A": ["a"], "LATE": ["a"]})
+        return original(connection, schema_name=schema_name)
+
+    monkeypatch.setattr(
+        registry_mod, "sync_station_catalog_on_connection", _commit_new_station_first
+    )
+    result = registry_mod.sync_station_inventory(engine, schema_name=GOLD)
+
+    # Same snapshot for both: LATE is in neither, and the run does not fail.
+    assert result.registry.assigned == ()
+    assert result.catalog.station_count == 1
+    assert "LATE" not in _registry(engine)
+
+    monkeypatch.setattr(registry_mod, "sync_station_catalog_on_connection", original)
+    result = registry_mod.sync_station_inventory(engine, schema_name=GOLD)
+    assert result.registry.assigned == ("LATE",)
+    assert set(_catalog(engine)) == {"A", "LATE"}
+
+
+def test_stations_pre_hook_fails_on_an_empty_registry_and_passes_after(engine):
+    macro = (
+        Path(__file__).resolve().parents[1]
+        / "dbt/macros/assert_station_id_registry_not_empty.sql"
+    ).read_text(encoding="utf-8")
+    do_block = re.search(r"do \$\$.*?\n\$\$", macro, re.DOTALL).group(0)
+
+    with pytest.raises(Exception, match="station_id_registry is empty"):
+        with engine.begin() as conn:
+            conn.execute(text(do_block))
+
+    _refresh(engine, {"A": ["a"]})
+    with engine.begin() as conn:
+        conn.execute(text(do_block))
+
+
+def test_respira_display_name_strips_an_existing_prefix(engine):
+    macro = (
+        Path(__file__).resolve().parents[1] / "dbt/macros/station_display_name.sql"
+    ).read_text(encoding="utf-8")
+    pattern = re.search(r"regexp_replace\(\{\{ name_col \}\}, ('[^']*')", macro)
+    with engine.connect() as conn:
+        name = conn.execute(
+            text(
+                "select 'Respira: ' || regexp_replace("
+                f"'respira: Centro', {pattern.group(1)}, '', 'i')"
+            )
+        ).scalar_one()
+    assert name == "Respira: Centro"
 
 
 # --------------------------------------------------------------------------

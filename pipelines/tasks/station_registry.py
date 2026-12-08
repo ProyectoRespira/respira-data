@@ -16,6 +16,12 @@ Three writers of the pipeline-owned respira_control tables live here:
 
 All three read dbt relations by ``<schema_name>.<model>``. The schema comes from
 ProjectConfig and is validated, because it is interpolated into SQL.
+
+Every public helper here binds or reads station codes, so none of them lets a
+raw SQLAlchemy or DBAPI error escape: those print the bound parameters and can
+quote the offending value. A database error becomes a StationInventoryError
+that names only the error class, SQLSTATE, constraint and relation, with no
+chained exception (see pipelines.tasks.db_errors).
 """
 
 from __future__ import annotations
@@ -28,13 +34,27 @@ from dataclasses import dataclass, field
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
+from pipelines.tasks.db_errors import sanitize_database_errors
+
 REGISTRY_TABLE = "respira_control.station_id_registry"
+SEED_TABLE = "respira_control.station_id_registry_seed"
 CATALOG_TABLE = "respira_control.station_catalog"
 STATION_ID_SEQUENCE = "respira_control.station_id_seq"
 
 INVENTORY_MODEL = "int_air_quality_stations"
 CATALOG_MODEL = "int_station_catalog"
 GOLD_STATIONS_MODEL = "stations"
+
+# Project relations that store a stations.id, as (model, column). With the old
+# row_number() numbering any id up to the largest one ever exposed may still
+# sit in these tables, so the initial load moves station_id_seq past all of
+# them: a new station must never inherit an id that old rows still point at.
+STATION_ID_RELATIONS: tuple[tuple[str, str], ...] = (
+    (GOLD_STATIONS_MODEL, "id"),
+    ("station_readings_gold", "station_id"),
+    ("station_inference_features", "station_id"),
+    ("inference_results", "station_id"),
+)
 
 _SCHEMA_NAME = re.compile(r"[a-z_][a-z0-9_]*")
 
@@ -47,6 +67,28 @@ _LOCK_REGISTRY = f"lock table {REGISTRY_TABLE} in share row exclusive mode"
 # EXCLUSIVE still allows SELECT, so the webapp and effective_station_policy keep
 # answering from the previous catalog while it is being replaced.
 _LOCK_CATALOG = f"lock table {CATALOG_TABLE} in exclusive mode"
+
+
+class StationInventoryError(RuntimeError):
+    """A registry or catalog statement failed in the database.
+
+    The message names the error class, SQLSTATE, constraint and relation only;
+    never a station code or any other bound value.
+    """
+
+
+_registry_errors = sanitize_database_errors(
+    StationInventoryError, "Station id registry sync failed in the database"
+)
+_catalog_errors = sanitize_database_errors(
+    StationInventoryError, "Station catalog sync failed in the database"
+)
+_inventory_errors = sanitize_database_errors(
+    StationInventoryError, "Station inventory sync failed in the database"
+)
+_initial_load_errors = sanitize_database_errors(
+    StationInventoryError, "Station registry initial load failed in the database"
+)
 
 
 def _relation(schema_name: str, model: str) -> str:
@@ -68,6 +110,7 @@ class RegistrySyncResult:
     reactivated: tuple[str, ...] = ()
 
 
+@_registry_errors
 def assign_station_ids(connection: Connection, codes: Iterable[str]) -> dict[str, int]:
     """Give each code a registry id if it has none, and return code -> id.
 
@@ -113,23 +156,21 @@ def assign_station_ids(connection: Connection, codes: Iterable[str]) -> dict[str
     return {str(code): int(station_id) for code, station_id in rows}
 
 
-def _registry_is_empty(connection: Connection) -> bool:
-    return not connection.execute(
-        text(f"select exists (select 1 from {REGISTRY_TABLE})")
-    ).scalar_one()
-
-
-def _relation_has_rows(connection: Connection, relation: str) -> bool:
-    exists = connection.execute(
-        text("select to_regclass(:relation) is not null"), {"relation": relation}
-    ).scalar_one()
-    if not exists:
-        return False
+def _registry_is_seeded(connection: Connection) -> bool:
     return bool(
-        connection.execute(text(f"select exists (select 1 from {relation})")).scalar()
+        connection.execute(text(f"select exists (select 1 from {SEED_TABLE})")).scalar()
     )
 
 
+def _relation_exists(connection: Connection, relation: str) -> bool:
+    return bool(
+        connection.execute(
+            text("select to_regclass(:relation) is not null"), {"relation": relation}
+        ).scalar_one()
+    )
+
+
+@_registry_errors
 def sync_station_id_registry_on_connection(
     connection: Connection, *, schema_name: str
 ) -> RegistrySyncResult:
@@ -137,12 +178,20 @@ def sync_station_id_registry_on_connection(
 
     Runs inside the caller's transaction. Raises instead of writing when the
     inventory is empty -- an upstream glitch must not retire every station --
-    or when the registry is still empty while gold already exposes stations,
-    which means the initial load has not run: assigning fresh ids from the
-    sequence then would renumber every station the API has published.
+    or when the registry has not been seeded by station_registry_initial_load
+    (no station_id_registry_seed row): assigning fresh ids from the sequence
+    then would renumber every station the API has published. The seed row is
+    explicit on purpose; an empty gold ``stations`` proves nothing, since a
+    failed rebuild empties it too.
     """
     inventory_relation = _relation(schema_name, INVENTORY_MODEL)
     connection.execute(text(_LOCK_REGISTRY))
+
+    if not _registry_is_seeded(connection):
+        raise RuntimeError(
+            f"{REGISTRY_TABLE} has not been seeded ({SEED_TABLE} is empty). Run "
+            "the station_registry_initial_load flow first so existing ids are kept."
+        )
 
     codes = sorted(
         {
@@ -159,14 +208,6 @@ def sync_station_id_registry_on_connection(
         raise RuntimeError(
             f"{inventory_relation} returned no stations; refusing to retire the "
             "whole station_id_registry."
-        )
-
-    gold_stations = _relation(schema_name, GOLD_STATIONS_MODEL)
-    if _registry_is_empty(connection) and _relation_has_rows(connection, gold_stations):
-        raise RuntimeError(
-            f"{REGISTRY_TABLE} is empty but {gold_stations} already exposes "
-            "station ids. Run the station_registry_initial_load flow first so "
-            "existing ids are kept."
         )
 
     before = set(
@@ -219,6 +260,7 @@ def sync_station_id_registry_on_connection(
     )
 
 
+@_registry_errors
 def sync_station_id_registry(engine: Engine, *, schema_name: str) -> RegistrySyncResult:
     with engine.begin() as connection:
         return sync_station_id_registry_on_connection(
@@ -237,6 +279,7 @@ class CatalogSyncResult:
     removed: tuple[str, ...] = ()
 
 
+@_catalog_errors
 def sync_station_catalog_on_connection(
     connection: Connection, *, schema_name: str
 ) -> CatalogSyncResult:
@@ -249,7 +292,9 @@ def sync_station_catalog_on_connection(
     """
     catalog_relation = _relation(schema_name, CATALOG_MODEL)
     connection.execute(text(_LOCK_CATALOG))
-    connection.execute(text("drop table if exists station_catalog_incoming"))
+    # pg_temp-qualified: an unqualified name would resolve through search_path
+    # and could drop a permanent table of the same name.
+    connection.execute(text("drop table if exists pg_temp.station_catalog_incoming"))
     connection.execute(
         text(
             f"""
@@ -275,17 +320,15 @@ def sync_station_catalog_on_connection(
             f"{CATALOG_TABLE}."
         )
 
-    missing_ids = connection.execute(
-        text(
-            "select station_code from station_catalog_incoming "
-            "where station_id is null order by station_code"
-        )
-    ).scalars()
-    missing = [str(code) for code in missing_ids]
+    missing = connection.execute(
+        text("select count(*) from station_catalog_incoming where station_id is null")
+    ).scalar_one()
     if missing:
+        # Count only: this message reaches Prefect logs and Slack, and a
+        # station code may belong to a private station.
         raise RuntimeError(
-            f"{len(missing)} catalog station(s) have no registry id "
-            f"(sync_station_id_registry did not run?): {', '.join(missing)}"
+            f"{missing} catalog station(s) have no registry id "
+            "(sync_station_id_registry did not run in the same transaction?)."
         )
 
     removed = connection.execute(
@@ -328,9 +371,56 @@ def sync_station_catalog_on_connection(
     return CatalogSyncResult(station_count=int(count), removed=removed_codes)
 
 
+@_catalog_errors
 def sync_station_catalog(engine: Engine, *, schema_name: str) -> CatalogSyncResult:
     with engine.begin() as connection:
         return sync_station_catalog_on_connection(connection, schema_name=schema_name)
+
+
+# --------------------------------------------------------------------------
+# Registry + catalog in one snapshot (what the pipeline runs)
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InventorySyncResult:
+    registry: RegistrySyncResult
+    catalog: CatalogSyncResult
+
+    def log_line(self) -> str:
+        """Counts only: station codes never reach Prefect logs or Slack."""
+        return (
+            f"station inventory: {self.registry.inventory_count} stations; "
+            f"registry assigned={len(self.registry.assigned)} "
+            f"retired={len(self.registry.retired)} "
+            f"reactivated={len(self.registry.reactivated)}; "
+            f"catalog {self.catalog.station_count} stations, "
+            f"removed={len(self.catalog.removed)}"
+        )
+
+
+@_inventory_errors
+def sync_station_inventory(engine: Engine, *, schema_name: str) -> InventorySyncResult:
+    """Sync the registry and then the catalog in one REPEATABLE READ transaction.
+
+    Both read live views over the canonical tables. In two separate
+    transactions, a station that canonical commits between them would reach
+    the catalog sync without a registry id and fail the run. Here the registry
+    lock is the first statement, so the snapshot both syncs read is taken
+    after it, and every station the catalog sees was also seen -- and given an
+    id -- by the registry sync. A station committed later waits for the next
+    run.
+    """
+    with engine.connect() as raw_connection:
+        connection = raw_connection.execution_options(isolation_level="REPEATABLE READ")
+        with connection.begin():
+            registry = sync_station_id_registry_on_connection(
+                connection, schema_name=schema_name
+            )
+            catalog = sync_station_catalog_on_connection(
+                connection, schema_name=schema_name
+            )
+    return InventorySyncResult(registry=registry, catalog=catalog)
 
 
 # --------------------------------------------------------------------------
@@ -444,58 +534,103 @@ def plan_initial_load(
     )
 
 
-def _advance_sequence_past_registry(connection: Connection) -> int | None:
-    """Move station_id_seq past the largest registered id; never backwards."""
-    max_id = connection.execute(
-        text(f"select max(station_id) from {REGISTRY_TABLE}")
-    ).scalar()
-    if max_id is None:
-        return None
+def _max_station_id_in_use(connection: Connection, schema_name: str) -> int | None:
+    """Largest station id any project table still stores, or None.
+
+    Relations that do not exist yet (a fresh environment, inference disabled)
+    are skipped.
+    """
+    largest: int | None = None
+    for model, column in STATION_ID_RELATIONS:
+        relation = _relation(schema_name, model)
+        if not _relation_exists(connection, relation):
+            continue
+        value = connection.execute(
+            text(f"select max({column}) from {relation}")
+        ).scalar()
+        if value is not None and (largest is None or int(value) > largest):
+            largest = int(value)
+    return largest
+
+
+def _advance_sequence_to_floor(connection: Connection, floor: int | None) -> int:
+    """Make station_id_seq hand out ids above ``floor``; never move it back.
+
+    Returns the next id the sequence will give.
+    """
     last_value, is_called = connection.execute(
         text(f"select last_value, is_called from {STATION_ID_SEQUENCE}")
     ).one()
-    next_value = last_value + 1 if is_called else last_value
-    if int(max_id) >= int(next_value):
+    next_value = int(last_value) + 1 if is_called else int(last_value)
+    if floor is not None and floor >= next_value:
         connection.execute(
             text("select setval(cast(:sequence as regclass), :value, true)"),
-            {"sequence": STATION_ID_SEQUENCE, "value": int(max_id)},
+            {"sequence": STATION_ID_SEQUENCE, "value": int(floor)},
         )
-        return int(max_id) + 1
-    return int(next_value)
+        return int(floor) + 1
+    return next_value
 
 
 @dataclass(frozen=True)
 class InitialLoadResult:
     plan: InitialLoadPlan
     dry_run: bool
+    # Largest id found in the registry, gold stations and the other project
+    # tables that store a station id, and the explicit floor, if any.
+    max_id_in_use: int | None = None
     next_station_id: int | None = None
 
 
+@_initial_load_errors
 def load_station_registry_from_gold(
-    connection: Connection, *, schema_name: str, dry_run: bool
+    connection: Connection,
+    *,
+    schema_name: str,
+    dry_run: bool,
+    confirm_empty_gold: bool = False,
+    min_next_station_id: int | None = None,
 ) -> InitialLoadResult:
     """Seed the registry with the ids gold ``stations`` exposes today.
 
     Runs in the caller's transaction. Raises InitialLoadAmbiguityError -- and
-    writes nothing -- when the plan has any ambiguity. Rerunning it after a
-    successful load is a no-op (every pair is already registered).
+    writes nothing -- when the plan has any ambiguity.
+
+    An empty or missing gold ``stations`` is refused: it usually means a failed
+    or empty rebuild, and seeding from it would let the pipeline number every
+    station from 1. Only on a fresh environment, where gold is empty on
+    purpose, pass ``confirm_empty_gold=True``. It is refused when gold has rows.
+
+    On apply, writes the station_id_registry_seed row the registry sync
+    requires, and moves station_id_seq past the largest id stored anywhere in
+    the project (see STATION_ID_RELATIONS) and past ``min_next_station_id - 1``
+    -- use that for ids only the webapp still references. Rerunning it after a
+    successful load is a no-op apart from raising the floor.
     """
     stations_relation = _relation(schema_name, GOLD_STATIONS_MODEL)
+    if min_next_station_id is not None and int(min_next_station_id) < 1:
+        raise ValueError("min_next_station_id must be a positive integer.")
     connection.execute(text(_LOCK_REGISTRY))
 
-    exists = connection.execute(
-        text("select to_regclass(:relation) is not null"),
-        {"relation": stations_relation},
-    ).scalar_one()
-    if not exists:
-        raise RuntimeError(f"{stations_relation} does not exist; nothing to load.")
+    current: list[tuple[str | None, int | None]] = []
+    if _relation_exists(connection, stations_relation):
+        current = [
+            (code, station_id)
+            for code, station_id in connection.execute(
+                text(f"select station_code, id from {stations_relation}")
+            ).all()
+        ]
+    if not current and not confirm_empty_gold:
+        raise RuntimeError(
+            f"{stations_relation} is missing or empty; refusing to seed the "
+            "registry from it. Rebuild gold first, or pass "
+            "confirm_empty_gold=True only on a fresh environment."
+        )
+    if current and confirm_empty_gold:
+        raise RuntimeError(
+            f"confirm_empty_gold=True but {stations_relation} has "
+            f"{len(current)} row(s); load them instead."
+        )
 
-    current = [
-        (code, station_id)
-        for code, station_id in connection.execute(
-            text(f"select station_code, id from {stations_relation}")
-        ).all()
-    ]
     registry = [
         (code, station_id)
         for code, station_id in connection.execute(
@@ -506,8 +641,20 @@ def load_station_registry_from_gold(
     plan = plan_initial_load(current, registry)
     if plan.blocked:
         raise InitialLoadAmbiguityError(plan)
+
+    candidates = [
+        value
+        for value in (
+            _max_station_id_in_use(connection, schema_name),
+            max((sid for _, sid in plan.to_insert), default=None),
+            max((int(sid) for _, sid in registry), default=None),
+            int(min_next_station_id) - 1 if min_next_station_id is not None else None,
+        )
+        if value is not None
+    ]
+    floor = max(candidates) if candidates else None
     if dry_run:
-        return InitialLoadResult(plan=plan, dry_run=True)
+        return InitialLoadResult(plan=plan, dry_run=True, max_id_in_use=floor)
 
     if plan.to_insert:
         # Explicit ids, no on conflict: under the registry lock nothing else
@@ -529,5 +676,19 @@ def load_station_registry_from_gold(
             },
         )
 
-    next_id = _advance_sequence_past_registry(connection)
-    return InitialLoadResult(plan=plan, dry_run=False, next_station_id=next_id)
+    next_id = _advance_sequence_to_floor(connection, floor)
+    # The first successful load wins; a rerun keeps the original record.
+    connection.execute(
+        text(
+            f"""
+            insert into {SEED_TABLE}
+                (pairs_loaded, empty_gold_confirmed, next_station_id)
+            values (:pairs, :empty, :next_id)
+            on conflict (singleton) do nothing
+            """
+        ),
+        {"pairs": len(current), "empty": not current, "next_id": next_id},
+    )
+    return InitialLoadResult(
+        plan=plan, dry_run=False, max_id_in_use=floor, next_station_id=next_id
+    )

@@ -26,10 +26,7 @@ from pipelines.tasks.gates import (
     should_alert_on_tests,
 )
 from pipelines.tasks.notifications import notify_dbt_tests_failed, notify_flow_failure
-from pipelines.tasks.station_registry import (
-    sync_station_catalog,
-    sync_station_id_registry,
-)
+from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -76,20 +73,9 @@ def _sync_station_inventory(settings, engine, project, ctx, logger) -> None:
         f"dbt station inventory stage failed for {project.project_code}",
     )
 
-    registry = sync_station_id_registry(engine, schema_name=project.schema_name)
-    logger.info(
-        "station_id_registry: %s stations, assigned=%s retired=%s reactivated=%s",
-        registry.inventory_count,
-        list(registry.assigned),
-        list(registry.retired),
-        list(registry.reactivated),
-    )
-    catalog = sync_station_catalog(engine, schema_name=project.schema_name)
-    logger.info(
-        "station_catalog: %s stations, removed=%s",
-        catalog.station_count,
-        list(catalog.removed),
-    )
+    # Registry and catalog in one snapshot; counts only in the log.
+    result = sync_station_inventory(engine, schema_name=project.schema_name)
+    logger.info(result.log_line())
 
 
 @flow(name="project_pipeline")

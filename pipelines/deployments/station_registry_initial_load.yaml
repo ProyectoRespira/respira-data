@@ -5,6 +5,8 @@ work_pool:
 # One-off cutover. Runs as a dry run unless dry_run is set to false explicitly.
 parameters:
   dry_run: true
+  # Fresh environments only: seed although gold stations is empty.
+  confirm_empty_gold: false
 concurrency_limit:
   limit: 1
   collision_strategy: ENQUEUE

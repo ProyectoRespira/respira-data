@@ -9,6 +9,7 @@ from pipelines.tasks.db import (
     ensure_respira_control,
     ensure_respira_control_views,
     ensure_station_overrides_table,
+    ensure_station_registry_seed_table,
     get_engine,
     validate_backend_roles,
 )
@@ -58,6 +59,11 @@ def warehouse_bootstrap() -> None:
         # backend both resolve publication through effective_station_policy.
         logger.info("Ensuring respira_control views")
         ensure_respira_control_views(engine, backend_role=settings.BACKEND_DB_ROLE)
+
+        # Marker the one-off initial load writes; the registry sync refuses to
+        # assign ids without it. Needs the respira_control schema.
+        logger.info("Ensuring respira_control.station_id_registry_seed")
+        ensure_station_registry_seed_table(engine)
     finally:
         engine.dispose()
 

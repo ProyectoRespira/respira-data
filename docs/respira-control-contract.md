@@ -7,12 +7,19 @@ output (every air-quality station, public and private) is built into.
 
 respira-data owns the DDL of both. `warehouse_bootstrap` provisions them from
 `pipelines/sql/05_respira_control.sql` through
-`pipelines.tasks.db.ensure_respira_control`, as the dbt/Prefect user, which
-therefore owns every object. The file is safe to re-run: a re-run creates
+`pipelines.tasks.db.ensure_respira_control`, then creates the
+`effective_station_policy` view from `06_respira_control_views.sql`
+(`ensure_respira_control_views`) and the pipeline-internal
+`station_id_registry_seed` table from `07_station_registry_seed.sql`
+(`ensure_station_registry_seed_table`). It runs as the dbt/Prefect user, which
+therefore owns every object. The files are safe to re-run: a re-run creates
 the objects that are missing, replaces functions and views, and re-applies
-the grants. It does **not** alter a table, index or trigger that already
-exists, even if the file now defines it differently; changing one of those
-needs its own migration step. It contains structure only — no station
+the grants. Apart from one constraint, they do **not** alter a table, index
+or trigger that already exists, even if a file now defines it differently;
+changing one of those needs its own migration step. The exception is
+`station_routing_run_applied_only_enforce`: a re-run adds it to an existing
+`station_routing_run` when missing (`NOT VALID`, then `VALIDATE`), so a stored
+row that breaks it fails the bootstrap. They contain structure only — no station
 codes, source codes or policy rows.
 
 respira-webapp only **reflects** these tables. It never creates or alters
@@ -35,6 +42,7 @@ them, and its database role has no `CREATE` on either schema.
 | `station_publication_policy` | backend (Admin) | pipeline, backend |
 | `station_publication_policy_audit` | backend (Admin), append-only | backend |
 | `effective_station_policy` (view, DATA 03) | — | pipeline, backend |
+| `station_id_registry_seed` (DATA 02) | pipeline (initial load), one row | pipeline |
 | `station_routing_run` | pipeline; `applied_at` set once | pipeline, backend |
 | `station_routing` | pipeline, append-only | pipeline, backend |
 | `respira_private.*` | dbt (pipeline) | backend private role |
@@ -157,10 +165,19 @@ bootstrap.
 
 ### `effective_station_policy`
 
-A view created by DATA 03, not by this bootstrap: one row per catalog station
-with `station_code`, `station_id`, `is_public`, `publish_from`,
-`decision_source`. The bootstrap grants the backend `SELECT` on it when it
-already exists; whatever creates the view must grant it too.
+A view (DATA 03) that `warehouse_bootstrap` creates or replaces from
+`pipelines/sql/06_respira_control_views.sql`, after the tables it reads: one
+row per catalog station with `station_code`, `station_id`, `is_public`,
+`publish_from`, `decision_source`. The same file grants the backend `SELECT`
+on it.
+
+### `station_id_registry_seed`
+
+Pipeline-internal (DATA 02), created by `warehouse_bootstrap` from
+`pipelines/sql/07_station_registry_seed.sql`; the backend gets no privilege on
+it. It holds at most one row, written by the one-off
+`station_registry_initial_load` flow. The registry sync refuses to assign ids
+until that row exists; see `docs/station-id-registry.md`.
 
 ## Roles and grants
 
@@ -370,13 +387,14 @@ any write fails on privileges. Reflect them as unmanaged models with:
 
 ## Not provisioned by the bootstrap
 
-- `effective_station_policy` (DATA 03).
 - The relations inside `respira_private` (dbt, DATA 05). The bootstrap only
   creates the empty schema and its grants.
 - Source policies for the rollout (DATA 09): public `fiuna_airbyte`,
   `airelibre_airbyte`, `mades_open_airbyte`; everything else private by
   absence of a row.
-- `setval` of `station_id_seq` past the ids the API already exposes (DATA 02).
+- `setval` of `station_id_seq` past the ids the API already exposes, and the
+  `station_id_registry_seed` row: both written by the one-off
+  `station_registry_initial_load` flow (DATA 02), not by the bootstrap.
 
 ## Maintenance
 

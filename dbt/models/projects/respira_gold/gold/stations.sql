@@ -1,4 +1,7 @@
-{{ config(materialized='table') }}
+{{ config(
+  materialized='table',
+  pre_hook="{{ assert_station_id_registry_not_empty() }}"
+) }}
 
 with stations as (
   select * from {{ ref('int_air_quality_stations') }}

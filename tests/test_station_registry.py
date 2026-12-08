@@ -13,13 +13,21 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pipelines.config.projects import ProjectConfig, get_project_config
+from pipelines.flows import dbt_build as dbt_build_module
 from pipelines.flows import project_pipeline as pipeline_module
 from pipelines.flows import warehouse_bootstrap as warehouse_bootstrap_flow
 from pipelines.tasks import db
-from pipelines.tasks.station_registry import _relation, plan_initial_load
+from pipelines.tasks.station_registry import (
+    CatalogSyncResult,
+    InventorySyncResult,
+    RegistrySyncResult,
+    _relation,
+    plan_initial_load,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VIEWS_SQL = REPO_ROOT / "pipelines/sql/06_respira_control_views.sql"
+SEED_SQL = REPO_ROOT / "pipelines/sql/07_station_registry_seed.sql"
 
 
 def _read(relative_path: str) -> str:
@@ -170,6 +178,11 @@ def test_warehouse_bootstrap_creates_the_views_after_the_tables(monkeypatch):
         "ensure_respira_control_views",
         lambda _engine, **kw: calls.append(f"views:{kw['backend_role']}"),
     )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_station_registry_seed_table",
+        lambda _engine: calls.append("seed_table"),
+    )
 
     # Called through .fn with a plain logger so the test does not depend on a
     # Prefect run context.
@@ -183,6 +196,8 @@ def test_warehouse_bootstrap_creates_the_views_after_the_tables(monkeypatch):
     assert views != "views:"
     if "ensure_respira_control" in calls:
         assert calls.index("ensure_respira_control") < calls.index(views)
+        assert calls.index("ensure_respira_control") < calls.index("seed_table")
+    assert "seed_table" in calls
     assert calls[-1] == "dispose"
 
 
@@ -267,14 +282,10 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
         "persist_dbt_audit": MagicMock(),
         "notify_flow_failure": MagicMock(),
         "notify_dbt_tests_failed": MagicMock(),
-        "sync_station_id_registry": MagicMock(
+        "sync_station_inventory": MagicMock(
             side_effect=lambda _e, schema_name: (
-                order.append(f"registry:{schema_name}") or registry
-            )
-        ),
-        "sync_station_catalog": MagicMock(
-            side_effect=lambda _e, schema_name: (
-                order.append(f"catalog:{schema_name}") or catalog
+                order.append(f"inventory:{schema_name}")
+                or InventorySyncResult(registry=registry, catalog=catalog)
             )
         ),
     }
@@ -287,11 +298,10 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
 def test_project_pipeline_assigns_ids_and_refreshes_catalog_before_the_project_run():
     order = _run_pipeline(_project("project_respira_gold_station_inventory"))
 
-    assert order[:5] == [
+    assert order[:4] == [
         "deps",
         "run:project_respira_gold_station_inventory",
-        "registry:respira_gold",
-        "catalog:respira_gold",
+        "inventory:respira_gold",
         "run:project_respira_gold",
     ]
 
@@ -299,7 +309,7 @@ def test_project_pipeline_assigns_ids_and_refreshes_catalog_before_the_project_r
 def test_project_pipeline_skips_the_stage_when_not_configured():
     order = _run_pipeline(_project(None))
 
-    assert not any(step.startswith(("registry", "catalog")) for step in order)
+    assert not any(step.startswith("inventory") for step in order)
 
 
 def test_project_pipeline_stops_when_the_inventory_views_fail_to_build():
@@ -320,3 +330,136 @@ def test_initial_load_deployment_is_manual_and_dry_run_by_default():
         "pipelines/flows/station_registry_initial_load.py:"
         "station_registry_initial_load" in script
     )
+
+
+# --------------------------------------------------------------------------
+# Review fixes: seed marker, empty-registry guard, other project paths, logs
+# --------------------------------------------------------------------------
+
+
+def test_seed_sql_has_no_percent_sign_and_requires_confirmation_for_zero_pairs():
+    sql = SEED_SQL.read_text(encoding="utf-8")
+    assert "%" not in sql
+    assert "create table if not exists respira_control.station_id_registry_seed" in sql
+    assert "check (pairs_loaded > 0 or empty_gold_confirmed)" in sql
+    # Pipeline-internal: no grant to the backend.
+    executable = "\n".join(
+        line for line in sql.splitlines() if not line.strip().startswith("--")
+    ).lower()
+    assert "grant" not in executable
+
+
+def test_ensure_station_registry_seed_table_propagates_failures(monkeypatch):
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        db, "execute_statements", lambda _e, stmts: captured.update(stmts=stmts)
+    )
+    db.ensure_station_registry_seed_table(object())
+    assert any("station_id_registry_seed" in stmt for stmt in captured["stmts"])
+
+    error = db.SQLAlchemyError("boom")
+
+    def _raise(_engine, _statements):
+        raise error
+
+    monkeypatch.setattr(db, "execute_statements", _raise)
+    with pytest.raises(RuntimeError) as excinfo:
+        db.ensure_station_registry_seed_table(object())
+    assert excinfo.value.__cause__ is error
+
+
+def test_gold_stations_refuses_to_rebuild_from_an_empty_registry():
+    stations = _read("dbt/models/projects/respira_gold/gold/stations.sql")
+    macro = _read("dbt/macros/assert_station_id_registry_not_empty.sql")
+
+    assert 'pre_hook="{{ assert_station_id_registry_not_empty() }}"' in stations
+    assert "from respira_control.station_id_registry" in macro
+    assert "raise exception" in macro
+
+
+def test_respira_display_name_regex_uses_a_single_backslash():
+    macro = _read("dbt/macros/station_display_name.sql")
+    assert "'^Respira:\\s*'" in macro
+    assert "'^Respira:\\\\s*'" not in macro
+
+
+def test_inventory_log_line_reports_counts_only():
+    result = InventorySyncResult(
+        registry=RegistrySyncResult(
+            inventory_count=3,
+            assigned=("respira_SECRET1",),
+            retired=("respira_SECRET2",),
+            reactivated=("respira_SECRET3",),
+        ),
+        catalog=CatalogSyncResult(station_count=3, removed=("respira_SECRET4",)),
+    )
+    line = result.log_line()
+    assert "SECRET" not in line
+    assert "assigned=1" in line and "retired=1" in line
+    assert "reactivated=1" in line and "removed=1" in line
+
+
+def test_project_pipeline_logs_no_station_codes():
+    source = _read("pipelines/flows/project_pipeline.py")
+    assert "list(registry." not in source
+    assert "list(catalog." not in source
+    assert "log_line()" in source
+
+
+def test_backfill_syncs_the_inventory_before_the_project_models():
+    source = _read("pipelines/flows/canonical_measurement_backfill.py")
+    block = source[source.index("if run_project_models_after:") :]
+    assert block.index("dbt_station_inventory_selector") < block.index(
+        "selector=project.dbt_selector"
+    )
+    assert block.index("sync_station_inventory(") < block.index(
+        "selector=project.dbt_selector"
+    )
+
+
+def test_dbt_build_syncs_the_inventory_before_the_project_models(monkeypatch):
+    order: list[str] = []
+    project = _project("project_respira_gold_station_inventory")
+
+    class _Engine:
+        def dispose(self):
+            order.append("dispose")
+
+    def _run(cmd, cwd, check, capture_output, text):
+        order.append(" ".join(cmd[1:]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dbt_build_module.subprocess, "run", _run)
+    monkeypatch.setattr(
+        dbt_build_module, "get_settings", lambda: SimpleNamespace(DBT_PROJECT_DIR=".")
+    )
+    monkeypatch.setattr(dbt_build_module, "get_engine", lambda _s: _Engine())
+    monkeypatch.setattr(dbt_build_module, "list_project_configs", lambda: [project])
+    monkeypatch.setattr(
+        dbt_build_module, "get_run_logger", lambda: logging.getLogger("t")
+    )
+    monkeypatch.setattr(
+        dbt_build_module,
+        "sync_station_inventory",
+        lambda _e, schema_name: (
+            order.append(f"inventory:{schema_name}")
+            or InventorySyncResult(
+                registry=RegistrySyncResult(inventory_count=1),
+                catalog=CatalogSyncResult(station_count=1),
+            )
+        ),
+    )
+    flow_fn = dbt_build_module.dbt_build
+    getattr(flow_fn, "fn", flow_fn)()
+
+    assert order[-4:] == [
+        "run --selector project_respira_gold_station_inventory",
+        "inventory:respira_gold",
+        "run --selector project_respira_gold",
+        "dispose",
+    ]
+
+
+def test_initial_load_deployment_never_confirms_an_empty_gold_by_default():
+    deployment = _read("pipelines/deployments/station_registry_initial_load.yaml")
+    assert "confirm_empty_gold: false" in deployment

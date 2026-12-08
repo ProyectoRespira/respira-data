@@ -580,6 +580,15 @@ def _patch_bootstrap(monkeypatch, calls: list[str]):
         "ensure_station_overrides_table",
         lambda _engine, **_kwargs: calls.append("station_overrides"),
     )
+    # Steps later changes add after respira_control (DATA 03 views, registry
+    # seed table); stubbed so this test only exercises the bootstrap wiring.
+    for name in ("ensure_respira_control_views", "ensure_station_registry_seed_table"):
+        if hasattr(warehouse_bootstrap_flow, name):
+            monkeypatch.setattr(
+                warehouse_bootstrap_flow,
+                name,
+                lambda _engine, _n=name, **_kwargs: calls.append(_n),
+            )
 
 
 def test_warehouse_bootstrap_provisions_respira_control(monkeypatch):

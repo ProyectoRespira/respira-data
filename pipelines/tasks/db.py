@@ -17,6 +17,7 @@ INFERENCE_TABLES_SQL = SQL_DIR / "03_inference_tables.sql"
 STATION_OVERRIDES_SQL = SQL_DIR / "04_station_overrides_table.sql"
 RESPIRA_CONTROL_SQL = SQL_DIR / "05_respira_control.sql"
 RESPIRA_CONTROL_VIEWS_SQL = SQL_DIR / "06_respira_control_views.sql"
+STATION_REGISTRY_SEED_SQL = SQL_DIR / "07_station_registry_seed.sql"
 logger = logging.getLogger(__name__)
 _DOLLAR_QUOTE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -338,4 +339,21 @@ def ensure_respira_control_views(engine: Engine, *, backend_role: str) -> None:
         raise RuntimeError(
             "Unable to create respira_control.effective_station_policy; it "
             "needs the respira_control tables from ensure_respira_control."
+        ) from exc
+
+
+def ensure_station_registry_seed_table(engine: Engine) -> None:
+    """Create respira_control.station_id_registry_seed if it is missing.
+
+    Must run after ensure_respira_control, which creates the schema. Raises on
+    failure: without the table, the registry sync cannot tell a seeded registry
+    from an unseeded one and refuses every project run.
+    """
+    sql = STATION_REGISTRY_SEED_SQL.read_text(encoding="utf-8")
+    try:
+        execute_statements(engine, _split_sql_statements(sql))
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Unable to create respira_control.station_id_registry_seed; it "
+            "needs the respira_control schema from ensure_respira_control."
         ) from exc
