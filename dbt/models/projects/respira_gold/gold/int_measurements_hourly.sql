@@ -26,10 +26,7 @@ with base as (
     'hum',
     'pres',
     'wspd',
-    'wdir',
-    'co2',
-    'tvoc_index',
-    'nox_index'
+    'wdir'
   )
 )
 
