@@ -213,7 +213,17 @@ def test_ensure_station_overrides_table_propagates_failures(monkeypatch):
 
 @pytest.mark.parametrize(
     "bad_role",
-    ["backenduser; drop table x", "back enduser", "", '"quoted"', "1role"],
+    [
+        "backenduser; drop table x",
+        "back enduser",
+        "",
+        '"quoted"',
+        "1role",
+        # Same rule as respira_control: capitals fold to another role name, and
+        # a dollar sign could close the do-block quote.
+        "BackendUser",
+        "role$$",
+    ],
 )
 def test_ensure_station_overrides_table_rejects_unsafe_role_names(bad_role):
     """The role is interpolated into GRANT statements, so it is validated."""
@@ -236,6 +246,11 @@ def test_warehouse_bootstrap_provisions_station_overrides(monkeypatch):
         warehouse_bootstrap_flow,
         "ensure_ops_audit_tables",
         lambda _engine, **_kwargs: calls.append("ops"),
+    )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_respira_control",
+        lambda _engine, **_kwargs: calls.append("respira_control"),
     )
 
     captured: dict[str, object] = {}
@@ -274,6 +289,11 @@ def test_warehouse_bootstrap_fails_when_station_overrides_cannot_be_provisioned(
     monkeypatch.setattr(
         warehouse_bootstrap_flow,
         "ensure_ops_audit_tables",
+        lambda _engine, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_respira_control",
         lambda _engine, **_kwargs: None,
     )
 

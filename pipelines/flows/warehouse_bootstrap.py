@@ -6,8 +6,10 @@ from pipelines.config.settings import get_settings
 from pipelines.tasks.db import (
     ensure_ops_audit_tables,
     ensure_project_inference_tables,
+    ensure_respira_control,
     ensure_station_overrides_table,
     get_engine,
+    validate_backend_roles,
 )
 
 
@@ -15,6 +17,9 @@ from pipelines.tasks.db import (
 def warehouse_bootstrap() -> None:
     logger = get_run_logger()
     settings = get_settings()
+    # Both role names are interpolated into GRANTs. Check them before any DDL
+    # runs, so a bad setting cannot leave the warehouse half bootstrapped.
+    validate_backend_roles(settings.BACKEND_DB_ROLE, settings.BACKEND_PRIVATE_DB_ROLE)
     engine = get_engine(settings)
 
     try:
@@ -34,6 +39,17 @@ def warehouse_bootstrap() -> None:
         # the pipeline pointed at a missing relation.
         logger.info("Ensuring respira_gold.station_overrides")
         ensure_station_overrides_table(engine, backend_role=settings.BACKEND_DB_ROLE)
+
+        # Station identity, publication policies and routing snapshots, shared
+        # with the respira-webapp backend, plus the respira_private schema and
+        # the grants that keep the public credential out of it. Strict for the
+        # same reason as station_overrides.
+        logger.info("Ensuring respira_control and respira_private")
+        ensure_respira_control(
+            engine,
+            backend_role=settings.BACKEND_DB_ROLE,
+            backend_private_role=settings.BACKEND_PRIVATE_DB_ROLE,
+        )
     finally:
         engine.dispose()
 

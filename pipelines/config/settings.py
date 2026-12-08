@@ -21,6 +21,11 @@ class RuntimeSettings(BaseSettings):
     # CREATE on the schema, which is what the failed deployment tried to rely on.
     BACKEND_DB_ROLE: str = "backenduser"
 
+    # Separate credential the backend uses to read private stations. The
+    # bootstrap grants it SELECT on respira_private and nothing else, and keeps
+    # BACKEND_DB_ROLE out of that schema; the two must be different roles.
+    BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
+
     DBT_PROJECT_DIR: str = str(REPO_ROOT / "dbt")
     DBT_PROFILES_DIR: str = str(REPO_ROOT / "dbt")
     DBT_TARGET: str = "prod"
