@@ -5,7 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pipelines.compat import flow, get_flow_context, get_run_logger
-from pipelines.config.projects import get_project_config
+from pipelines.config.projects import ProjectConfig, get_project_config
 from pipelines.config.settings import get_settings
 from pipelines.flows.project_inference import project_inference
 from pipelines.tasks.artifacts import (
@@ -79,11 +79,119 @@ def _sync_station_inventory(settings, engine, project, ctx, logger) -> None:
     logger.info(result.log_line())
 
 
+def _prepare_project(settings, engine, project: ProjectConfig, ctx, logger) -> None:
+    """Project seeds, their blocking tests and the station inventory sync.
+
+    Everything that has to be in place before the routing snapshot: the
+    snapshot reads the station catalog that the inventory sync refreshes.
+    """
+    if project.dbt_seed_selector:
+        seed_result = dbt_seed_selector(settings, selector=project.dbt_seed_selector)
+        seed_summary = _summary_from_result(seed_result)
+        persist_dbt_audit(engine, seed_result, seed_summary, ctx)
+        raise_if_failed(
+            seed_result,
+            f"dbt project seed stage failed for {project.project_code}",
+        )
+
+    if project.dbt_seed_tests_selector:
+        seed_test_result = dbt_test_selector(
+            settings, selector=project.dbt_seed_tests_selector
+        )
+        seed_test_summary = _summary_from_result(seed_test_result)
+        persist_dbt_audit(engine, seed_test_result, seed_test_summary, ctx)
+        raise_if_failed(
+            seed_test_result,
+            f"dbt project seed tests failed for {project.project_code}",
+        )
+
+    if project.dbt_station_inventory_selector:
+        _sync_station_inventory(settings, engine, project, ctx, logger)
+
+
+def _build_project(
+    settings,
+    engine,
+    project: ProjectConfig,
+    ctx,
+    logger,
+    *,
+    dbt_vars: dict[str, object] | None,
+) -> None:
+    """Run and test the project's models from the routing snapshot."""
+    # The alert context belongs to the project being built: a selector left
+    # over from an upstream project's test alert must not label this one.
+    ctx["project_code"] = project.project_code
+    ctx.pop("selector", None)
+
+    project_result = dbt_run_selector(
+        settings, selector=project.dbt_selector, vars_payload=dbt_vars
+    )
+    project_summary = _summary_from_result(project_result)
+    persist_dbt_audit(engine, project_result, project_summary, ctx)
+    raise_if_failed(
+        project_result, f"dbt project stage failed for {project.project_code}"
+    )
+
+    test_result = dbt_test_selector(
+        settings, selector=project.dbt_tests_selector, vars_payload=dbt_vars
+    )
+    test_summary = _summary_from_result(test_result)
+    persist_dbt_audit(engine, test_result, test_summary, ctx)
+
+    if (
+        test_result.status != "success"
+        and int(test_summary.get("tests_failed", 0)) <= 0
+    ):
+        raise RuntimeError(
+            f"dbt project tests command failed unexpectedly for {project.project_code}"
+        )
+
+    if should_alert_on_tests(test_summary):
+        ctx["selector"] = project.dbt_tests_selector
+        notify_dbt_tests_failed(ctx, test_summary)
+        logger.warning(format_test_alert(test_summary, project.dbt_tests_selector))
+        ctx.pop("selector", None)
+
+
+class ProjectPipelineError(RuntimeError):
+    """One or more projects failed to build or to run inference.
+
+    Each failure was already alerted under its own project when it was caught;
+    this only marks the run failed once every independent stage has run.
+    """
+
+
+def _alert_project_failure(ctx, project: ProjectConfig, message: str, logger) -> None:
+    """Alert one project's failure under that project's label.
+
+    A copy of the context, so later stages cannot relabel the alert. The
+    message is the stage's own error: dbt stage messages name the project and
+    the dbt command, and registry/routing errors are sanitized at the source,
+    so no station code reaches Slack.
+    """
+    alert_ctx = {**ctx, "project_code": project.project_code}
+    alert_ctx.pop("selector", None)
+    logger.error(
+        "project_pipeline stage failed for project_code=%s: %s",
+        project.project_code,
+        message,
+    )
+    notify_flow_failure(alert_ctx, message)
+
+
 @flow(name="project_pipeline")
 def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
     logger = get_run_logger()
     settings = get_settings()
     project = get_project_config(project_code)
+    # Downstream projects are built in this same run, after this one, from the
+    # same routing snapshot. respira_private reads one model of gold:
+    # int_station_id_map, its station ids (`dbt ls` on project_respira_private
+    # lists no other gold parent).
+    projects = [project] + [
+        get_project_config(code) for code in project.downstream_projects
+    ]
     engine = get_engine(settings)
     ensure_ops_audit_tables(engine)
 
@@ -98,6 +206,9 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         }
     )
 
+    # Failures of one project's build or inference, already alerted. They do
+    # not stop the other projects; the run fails at the end.
+    failures: list[str] = []
     try:
         # Checked before any dbt call, so a bad value changes nothing.
         routing_mode = validate_routing_mode(settings.ROUTING_MODE)
@@ -107,80 +218,100 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         persist_dbt_audit(engine, deps_result, deps_summary, ctx)
         raise_if_failed(deps_result, "dbt deps failed")
 
-        if project.dbt_seed_selector:
-            seed_result = dbt_seed_selector(
-                settings, selector=project.dbt_seed_selector
-            )
-            seed_summary = _summary_from_result(seed_result)
-            persist_dbt_audit(engine, seed_result, seed_summary, ctx)
-            raise_if_failed(
-                seed_result,
-                f"dbt project seed stage failed for {project.project_code}",
-            )
+        # Each dbt stage is audited under the project it builds. The root
+        # project's preparation (seeds, station inventory) is what the routing
+        # snapshot and every downstream project rely on, so its failure stops
+        # the run. A downstream project's failure only skips that project.
+        prepared: list[ProjectConfig] = []
+        for current in projects:
+            ctx["project_code"] = current.project_code
+            if current is project:
+                _prepare_project(settings, engine, current, ctx, logger)
+                prepared.append(current)
+                continue
+            try:
+                _prepare_project(settings, engine, current, ctx, logger)
+            except Exception as exc:  # noqa: BLE001
+                _alert_project_failure(ctx, current, str(exc), logger)
+                failures.append(str(exc))
+            else:
+                prepared.append(current)
+        # A routing failure belongs to the run, which is labelled by its root
+        # project, not by whichever project was prepared last.
+        ctx["project_code"] = project.project_code
 
-        if project.dbt_seed_tests_selector:
-            seed_test_result = dbt_test_selector(
-                settings, selector=project.dbt_seed_tests_selector
-            )
-            seed_test_summary = _summary_from_result(seed_test_result)
-            persist_dbt_audit(engine, seed_test_result, seed_test_summary, ctx)
-            raise_if_failed(
-                seed_test_result,
-                f"dbt project seed tests failed for {project.project_code}",
-            )
-
+        # Frozen once per run, after the registry and catalog are current and
+        # before any project's main models run; every dbt call below routes
+        # stations from this snapshot only, and policy changes made meanwhile
+        # apply to the next run. Only runs that keep the station inventory
+        # take one: the snapshot reads that catalog. A failure here stops the
+        # run before the main models, but the seeds and the inventory sync
+        # above have already run.
         dbt_vars: dict[str, object] | None = None
-        if project.dbt_station_inventory_selector:
-            _sync_station_inventory(settings, engine, project, ctx, logger)
-
-            # Frozen right after the registry and catalog are made current and
-            # before the project's main models run; every dbt call below routes
-            # stations from this snapshot only, and policy changes made
-            # meanwhile apply to the next run. Only projects that keep the
-            # station inventory take one: the snapshot reads that catalog.
-            # A failure here stops the run before the main models, but the
-            # seeds and the inventory sync above have already run.
+        if any(current.dbt_station_inventory_selector for current in projects):
             routing = snapshot_station_routing(
                 engine, flow_run_id=ctx.get("flow_run_id"), mode=routing_mode
             )
             dbt_vars = routing.dbt_vars()
 
-        project_result = dbt_run_selector(
-            settings, selector=project.dbt_selector, vars_payload=dbt_vars
-        )
-        project_summary = _summary_from_result(project_result)
-        persist_dbt_audit(engine, project_result, project_summary, ctx)
-        raise_if_failed(
-            project_result, f"dbt project stage failed for {project.project_code}"
-        )
+        # Every project is built before any inference, and one project's
+        # failure does not stop the next one: respira_private (the
+        # institutional panel) does not use gold's ML output, and gold's
+        # inference does not read respira_private.
+        #
+        # The one exception is a failed root build. respira_private takes its
+        # station ids from gold's int_station_id_map; after a failed gold
+        # build that view may be missing or still on an older definition, and
+        # private would publish stations under ids that disagree with the
+        # registry. So a downstream project is skipped, not built, when the
+        # root project did not build.
+        built: set[str] = set()
+        for current in prepared:
+            if current is not project and project.project_code not in built:
+                message = (
+                    f"dbt project stage skipped for {current.project_code}: "
+                    f"{project.project_code} did not build"
+                )
+                logger.warning(message)
+                failures.append(message)
+                continue
+            try:
+                _build_project(
+                    settings, engine, current, ctx, logger, dbt_vars=dbt_vars
+                )
+            except Exception as exc:  # noqa: BLE001
+                _alert_project_failure(ctx, current, str(exc), logger)
+                failures.append(str(exc))
+                continue
+            built.add(current.project_code)
+            logger.info("project_pipeline built project_code=%s", current.project_code)
 
-        test_result = dbt_test_selector(
-            settings, selector=project.dbt_tests_selector, vars_payload=dbt_vars
-        )
-        test_summary = _summary_from_result(test_result)
-        persist_dbt_audit(engine, test_result, test_summary, ctx)
+        # Inference for every project that asks for it and whose own build
+        # succeeded, whatever happened to the other projects.
+        for current in prepared:
+            if not current.inference_enabled or current.project_code not in built:
+                continue
+            ctx["project_code"] = current.project_code
+            ctx.pop("selector", None)
+            try:
+                project_inference(
+                    project_code=current.project_code, as_of=as_of, engine=engine
+                )
+            except Exception as exc:  # noqa: BLE001
+                message = f"inference failed for {current.project_code}: {exc}"
+                _alert_project_failure(ctx, current, message, logger)
+                failures.append(message)
+        ctx["project_code"] = project.project_code
 
-        if (
-            test_result.status != "success"
-            and int(test_summary.get("tests_failed", 0)) <= 0
-        ):
-            raise RuntimeError(
-                f"dbt project tests command failed unexpectedly for {project.project_code}"
+        if failures:
+            # Each failure was alerted above under its own project.
+            raise ProjectPipelineError(
+                f"project_pipeline failed for project_code={project_code}: "
+                + "; ".join(failures)
             )
-
-        if should_alert_on_tests(test_summary):
-            ctx["selector"] = project.dbt_tests_selector
-            notify_dbt_tests_failed(ctx, test_summary)
-            logger.warning(format_test_alert(test_summary, project.dbt_tests_selector))
-
-        if project.inference_enabled:
-            project_inference(
-                project_code=project.project_code, as_of=as_of, engine=engine
-            )
-
-        logger.info(
-            "project_pipeline completed for project_code=%s", project.project_code
-        )
+        logger.info("project_pipeline completed for project_code=%s", project_code)
+    except ProjectPipelineError:
+        raise
     except Exception as exc:  # noqa: BLE001
         notify_flow_failure(ctx, str(exc))
         raise

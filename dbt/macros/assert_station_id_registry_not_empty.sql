@@ -1,5 +1,6 @@
 {#-
-  Pre-hook for project tables rebuilt from int_station_id_map (gold `stations`).
+  Pre-hook for project tables rebuilt from int_station_id_map (gold `stations`
+  and respira_private `stations`).
 
   int_station_id_map inner-joins the registry, so with an empty
   respira_control.station_id_registry a rebuild would replace `stations` with

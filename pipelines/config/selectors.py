@@ -3,6 +3,13 @@ SELECTOR_CANONICAL_INCREMENTAL_CORE = "canonical_incremental_core"
 SELECTOR_CANONICAL_SILVER = "canonical_silver"
 SELECTOR_CANONICAL_INCREMENTAL_STATE = "canonical_incremental_state"
 SELECTOR_CANONICAL_FULL_REFRESH = "canonical_full_refresh"
+SELECTOR_PROJECT_RESPIRA_GOLD = "project_respira_gold"
+SELECTOR_PROJECT_RESPIRA_GOLD_TESTS = "project_respira_gold_tests"
+SELECTOR_PROJECT_RESPIRA_GOLD_STATION_INVENTORY = (
+    "project_respira_gold_station_inventory"
+)
+SELECTOR_PROJECT_RESPIRA_PRIVATE = "project_respira_private"
+SELECTOR_PROJECT_RESPIRA_PRIVATE_TESTS = "project_respira_private_tests"
 SELECTOR_SHARED_CORE_SEED = "shared_core_seed"
 SELECTOR_SHARED_CORE_SEED_TESTS = "shared_core_seed_tests"
 SELECTOR_CANONICAL_BATCH_PREP = "canonical_batch_prep"

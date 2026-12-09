@@ -10,6 +10,8 @@ from pipelines.flows import project_pipeline as pipeline_module
 from pipelines.tasks.routing import RoutingSnapshot, RoutingSnapshotError
 
 ROUTING_VARS = {"routing_run_id": "flow-run-1"}
+# Captured before the autouse fixture below replaces it.
+_REAL_SYNC_STATION_INVENTORY = pipeline_module._sync_station_inventory
 
 
 @pytest.fixture(autouse=True)
@@ -562,3 +564,317 @@ def test_project_without_station_inventory_takes_no_routing_snapshot(
         settings, selector="project_respira_gold_tests", vars_payload=None
     )
     mock_notify_flow_failure.assert_not_called()
+
+
+def _registered_projects_pipeline_patches(order: list[str], audited: list[str]):
+    """Patches for running project_pipeline with the registered project configs.
+
+    get_project_config is left alone on purpose: these tests exercise the real
+    respira_gold -> respira_private chaining.
+    """
+    ok = _make_result("success", "dbt")
+    inventory = SimpleNamespace(log_line=lambda: "station inventory: 2 stations")
+    return {
+        # The autouse mock_station_inventory_sync fixture stubs the whole stage;
+        # these tests need the real one, so the inventory dbt run is recorded.
+        "_sync_station_inventory": _REAL_SYNC_STATION_INVENTORY,
+        "_git_sha": MagicMock(return_value="abc123"),
+        "get_flow_context": MagicMock(return_value={"flow_run_id": "flow-run-1"}),
+        "ensure_ops_audit_tables": MagicMock(),
+        "get_settings": MagicMock(return_value=_make_settings()),
+        "dbt_deps": MagicMock(side_effect=lambda _s: order.append("deps") or ok),
+        "dbt_seed_selector": MagicMock(
+            side_effect=lambda _s, selector: order.append(f"seed:{selector}") or ok
+        ),
+        "dbt_test_selector": MagicMock(
+            side_effect=lambda _s, selector, vars_payload=None: (
+                order.append(f"test:{selector}:{vars_payload}") or ok
+            )
+        ),
+        "_summary_from_result": MagicMock(
+            return_value={"tests_failed": 0, "tests_passed": 1}
+        ),
+        "persist_dbt_audit": MagicMock(
+            side_effect=lambda _e, _r, _s, audit_ctx: audited.append(
+                audit_ctx["project_code"]
+            )
+        ),
+        "sync_station_inventory": MagicMock(
+            side_effect=lambda _e, schema_name: (
+                order.append(f"inventory:{schema_name}") or inventory
+            )
+        ),
+        "project_inference": MagicMock(
+            side_effect=lambda **kwargs: order.append(
+                f"inference:{kwargs['project_code']}"
+            )
+        ),
+        "notify_dbt_tests_failed": MagicMock(),
+        "notify_flow_failure": MagicMock(),
+    }
+
+
+def test_project_pipeline_runs_respira_private_after_gold_in_the_same_run(
+    mock_routing_snapshot,
+):
+    order: list[str] = []
+    audited: list[str] = []
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches(order, audited)
+    mock_routing_snapshot.side_effect = lambda *_a, **_k: (
+        order.append("routing") or mock_routing_snapshot.return_value
+    )
+
+    def _run(_settings, selector, vars_payload=None):
+        order.append(f"run:{selector}:{vars_payload}")
+        return _make_result("success", f"dbt run {selector}")
+
+    with patch.multiple(
+        pipeline_module,
+        get_engine=MagicMock(return_value=engine),
+        dbt_run_selector=MagicMock(side_effect=_run),
+        **patches,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    # Station inventory and routing snapshot happen once, before gold; private
+    # is built after gold from the same snapshot, does not sync the inventory
+    # again, and gold's inference waits until both projects are built.
+    assert order == [
+        "deps",
+        "run:project_respira_gold_station_inventory:None",
+        "inventory:respira_gold",
+        "routing",
+        f"run:project_respira_gold:{ROUTING_VARS}",
+        f"test:project_respira_gold_tests:{ROUTING_VARS}",
+        f"run:project_respira_private:{ROUTING_VARS}",
+        f"test:project_respira_private_tests:{ROUTING_VARS}",
+        "inference:respira_gold",
+    ]
+    mock_routing_snapshot.assert_called_once()
+    patches["dbt_seed_selector"].assert_not_called()
+    # Each dbt stage is audited under the project it built.
+    assert audited == [
+        "respira_gold",
+        "respira_gold",
+        "respira_gold",
+        "respira_gold",
+        "respira_private",
+        "respira_private",
+    ]
+    patches["notify_flow_failure"].assert_not_called()
+    engine.dispose.assert_called_once_with()
+
+
+def test_project_pipeline_skips_respira_private_when_gold_run_fails(
+    mock_routing_snapshot,
+):
+    # respira_private reads gold's int_station_id_map; after a failed gold
+    # build it may be missing or stale, so private is skipped, not built.
+    order: list[str] = []
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches(order, [])
+
+    def _run(_settings, selector, vars_payload=None):
+        order.append(f"run:{selector}")
+        status = "failed" if selector == "project_respira_gold" else "success"
+        return _make_result(status, f"dbt run {selector}")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(side_effect=_run),
+            **patches,
+        ),
+        pytest.raises(pipeline_module.ProjectPipelineError) as exc_info,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    message = str(exc_info.value)
+    assert "dbt project stage failed for respira_gold" in message
+    assert "dbt project stage skipped for respira_private" in message
+    assert "run:project_respira_private" not in order
+    # Gold's own inference needs gold's build, so it does not run either.
+    assert not any(step.startswith(("test:", "inference:")) for step in order)
+    # One alert, for the project that failed; the skip is in the run error.
+    patches["notify_flow_failure"].assert_called_once()
+    failure_ctx, failure_message = patches["notify_flow_failure"].call_args.args
+    assert failure_ctx["project_code"] == "respira_gold"
+    assert "dbt project stage failed for respira_gold" in failure_message
+    engine.dispose.assert_called_once_with()
+
+
+def test_project_pipeline_builds_respira_private_even_when_gold_inference_fails(
+    mock_routing_snapshot,
+):
+    order: list[str] = []
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches(order, [])
+
+    def _inference(**kwargs):
+        order.append(f"inference:{kwargs['project_code']}")
+        raise RuntimeError("model file missing")
+
+    patches["project_inference"] = MagicMock(side_effect=_inference)
+
+    def _run(_settings, selector, vars_payload=None):
+        order.append(f"run:{selector}")
+        return _make_result("success", f"dbt run {selector}")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(side_effect=_run),
+            **patches,
+        ),
+        pytest.raises(pipeline_module.ProjectPipelineError) as exc_info,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    # The institutional panel is built and tested whatever ML does, and the
+    # run still fails and alerts, labelled with the project whose inference
+    # broke.
+    assert "inference failed for respira_gold: model file missing" in str(
+        exc_info.value
+    )
+    assert order.index("run:project_respira_private") < order.index(
+        "inference:respira_gold"
+    )
+    assert f"test:project_respira_private_tests:{ROUTING_VARS}" in order
+    patches["notify_flow_failure"].assert_called_once()
+    failure_ctx = patches["notify_flow_failure"].call_args.args[0]
+    assert failure_ctx["project_code"] == "respira_gold"
+    engine.dispose.assert_called_once_with()
+
+
+def test_project_pipeline_runs_gold_inference_even_when_respira_private_fails(
+    mock_routing_snapshot,
+):
+    order: list[str] = []
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches(order, [])
+
+    def _run(_settings, selector, vars_payload=None):
+        order.append(f"run:{selector}")
+        status = "failed" if selector == "project_respira_private" else "success"
+        return _make_result(status, f"dbt run {selector}")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(side_effect=_run),
+            **patches,
+        ),
+        pytest.raises(pipeline_module.ProjectPipelineError) as exc_info,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    # Gold's forecasts do not wait on the institutional panel; the run still
+    # fails afterwards, with one alert labelled respira_private.
+    assert "dbt project stage failed for respira_private" in str(exc_info.value)
+    assert order[-1] == "inference:respira_gold"
+    assert order.index("run:project_respira_private") < order.index(
+        "inference:respira_gold"
+    )
+    patches["project_inference"].assert_called_once_with(
+        project_code="respira_gold", as_of=None, engine=engine
+    )
+    patches["notify_flow_failure"].assert_called_once()
+    failure_ctx = patches["notify_flow_failure"].call_args.args[0]
+    assert failure_ctx["project_code"] == "respira_private"
+    engine.dispose.assert_called_once_with()
+
+
+def test_project_pipeline_alerts_each_failed_project_once(mock_routing_snapshot):
+    order: list[str] = []
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches(order, [])
+    patches["project_inference"] = MagicMock(side_effect=RuntimeError("no model"))
+
+    def _run(_settings, selector, vars_payload=None):
+        status = "failed" if selector == "project_respira_private" else "success"
+        return _make_result(status, f"dbt run {selector}")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(side_effect=_run),
+            **patches,
+        ),
+        pytest.raises(pipeline_module.ProjectPipelineError) as exc_info,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    labels = [
+        alert.args[0]["project_code"]
+        for alert in patches["notify_flow_failure"].call_args_list
+    ]
+    assert labels == ["respira_private", "respira_gold"]
+    message = str(exc_info.value)
+    assert "dbt project stage failed for respira_private" in message
+    assert "inference failed for respira_gold: no model" in message
+
+
+def test_project_pipeline_labels_a_routing_failure_with_the_root_project(
+    mock_routing_snapshot,
+):
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches([], [])
+    mock_routing_snapshot.side_effect = RuntimeError("control unreadable")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(return_value=_make_result("success", "dbt run")),
+            **patches,
+        ),
+        pytest.raises(RuntimeError, match="control unreadable"),
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    failure_ctx = patches["notify_flow_failure"].call_args.args[0]
+    assert failure_ctx["project_code"] == "respira_gold"
+    assert "selector" not in failure_ctx
+
+
+def test_project_pipeline_does_not_carry_gold_test_selector_into_private_failure(
+    mock_routing_snapshot,
+):
+    engine = MagicMock()
+    patches = _registered_projects_pipeline_patches([], [])
+    # Gold's tests report a failure (alert), then private's dbt run fails.
+    patches["_summary_from_result"] = MagicMock(
+        return_value={"tests_failed": 1, "tests_passed": 0}
+    )
+    patches["dbt_test_selector"] = MagicMock(
+        return_value=_make_result("failed", "dbt test")
+    )
+    patches["should_alert_on_tests"] = MagicMock(return_value=True)
+    patches["format_test_alert"] = MagicMock(return_value="tests failed")
+
+    def _run(_settings, selector, vars_payload=None):
+        status = "failed" if selector == "project_respira_private" else "success"
+        return _make_result(status, f"dbt run {selector}")
+
+    with (
+        patch.multiple(
+            pipeline_module,
+            get_engine=MagicMock(return_value=engine),
+            dbt_run_selector=MagicMock(side_effect=_run),
+            **patches,
+        ),
+        pytest.raises(
+            RuntimeError, match="dbt project stage failed for respira_private"
+        ),
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    patches["notify_dbt_tests_failed"].assert_called()
+    failure_ctx = patches["notify_flow_failure"].call_args.args[0]
+    assert failure_ctx["project_code"] == "respira_private"
+    assert "selector" not in failure_ctx

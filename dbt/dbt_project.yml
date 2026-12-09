@@ -36,6 +36,15 @@ models:
           +schema: respira_gold
         inference:
           +schema: respira_gold
+      # Institutional serving: every air-quality station, public or private.
+      # Readable only by the private backend role; see its README.md.
+      respira_private:
+        +schema: respira_private
+        # Its intermediate views stay out of respira_private, so the private
+        # backend role can read only the three contract tables. The
+        # intermediate schema has no backend grants.
+        intermediate:
+          +schema: intermediate
 seeds:
   respira_data:
     +schema: core

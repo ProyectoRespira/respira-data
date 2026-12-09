@@ -101,6 +101,10 @@ Table respira_gold.inference_results {
 
 ## Implementation notes (dbt)
 
+### Shared with respira_private
+- The project-scoped models that respira_private also builds (the `int_project_*` scope, the hourly station chain, regions, `stations`, `station_readings_gold`) keep their SQL in `dbt/macros/project_serving/<model>.sql`. The files in `gold/` only call the macro with `'respira_gold'`; edit the macro to change either project.
+- `int_station_id_map` is not duplicated: respira_private reads this one, so station ids match across both schemas.
+
 ### Region generation
 - If `regions_seed` is empty, each air-quality station becomes its own region.
 - `station_region_seed` can override station → region assignments (and can include weather stations too).
