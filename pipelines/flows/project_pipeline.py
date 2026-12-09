@@ -26,6 +26,7 @@ from pipelines.tasks.gates import (
     should_alert_on_tests,
 )
 from pipelines.tasks.notifications import notify_dbt_tests_failed, notify_flow_failure
+from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,6 +52,30 @@ def _summary_from_result(result) -> dict:
         load_run_results(result.run_results_path) if result.run_results_path else {}
     )
     return summarize_run_results(run_results)
+
+
+def _sync_station_inventory(settings, engine, project, ctx, logger) -> None:
+    """Assign stable station ids and refresh the station catalog.
+
+    Runs before the project's dbt run because int_station_id_map reads the
+    registry: a station first seen in this run must already have its id. The
+    inventory views are rebuilt first so both syncs read current definitions,
+    not whatever the previous run left behind.
+    """
+    inventory_result = dbt_run_selector(
+        settings, selector=project.dbt_station_inventory_selector
+    )
+    persist_dbt_audit(
+        engine, inventory_result, _summary_from_result(inventory_result), ctx
+    )
+    raise_if_failed(
+        inventory_result,
+        f"dbt station inventory stage failed for {project.project_code}",
+    )
+
+    # Registry and catalog in one snapshot; counts only in the log.
+    result = sync_station_inventory(engine, schema_name=project.schema_name)
+    logger.info(result.log_line())
 
 
 @flow(name="project_pipeline")
@@ -99,6 +124,9 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
                 seed_test_result,
                 f"dbt project seed tests failed for {project.project_code}",
             )
+
+        if project.dbt_station_inventory_selector:
+            _sync_station_inventory(settings, engine, project, ctx, logger)
 
         project_result = dbt_run_selector(settings, selector=project.dbt_selector)
         project_summary = _summary_from_result(project_result)

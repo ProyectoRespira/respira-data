@@ -35,6 +35,7 @@ from pipelines.tasks.measurement_runtime import (
     release_measurement_publish_lock,
 )
 from pipelines.tasks.notifications import notify_flow_failure
+from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -421,6 +422,22 @@ def canonical_measurement_backfill(
 
         if run_project_models_after:
             for project in list_project_configs():
+                # Same order as project_pipeline: a station first seen in the
+                # backfill must have its registry id before the project's
+                # models read int_station_id_map, or it is left out of gold.
+                if project.dbt_station_inventory_selector:
+                    inventory_result = dbt_run_selector(
+                        settings, selector=project.dbt_station_inventory_selector
+                    )
+                    _persist_result(engine, inventory_result, ctx)
+                    raise_if_failed(
+                        inventory_result,
+                        f"station inventory selector failed for {project.project_code}",
+                    )
+                    inventory = sync_station_inventory(
+                        engine, schema_name=project.schema_name
+                    )
+                    logger.info(inventory.log_line())
                 project_result = dbt_run_selector(
                     settings, selector=project.dbt_selector
                 )
