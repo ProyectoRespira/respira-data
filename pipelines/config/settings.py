@@ -26,6 +26,13 @@ class RuntimeSettings(BaseSettings):
     # BACKEND_DB_ROLE out of that schema; the two must be different roles.
     BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
 
+    # How project runs act on the per-run station routing snapshot. "report"
+    # writes and reports it without changing outputs; "enforce" is rejected
+    # until DATA 06. Validated by project_pipeline only
+    # (pipelines.tasks.routing.validate_routing_mode), so a typo here does not
+    # break the flows that never read it.
+    ROUTING_MODE: str = "report"
+
     DBT_PROJECT_DIR: str = str(REPO_ROOT / "dbt")
     DBT_PROFILES_DIR: str = str(REPO_ROOT / "dbt")
     DBT_TARGET: str = "prod"

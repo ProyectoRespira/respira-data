@@ -90,6 +90,12 @@ identifiers and must be different roles. See docs/respira-control-contract.md.
 | DBT_TIMEOUT_PROJECT_S | No | 1200 | pipelines/config/settings.py | Timeout for project run. |
 | DBT_TIMEOUT_TESTS_S | No | 1200 | pipelines/config/settings.py | Timeout for dbt tests. |
 
+## Station Publication Routing
+
+| Variable | Required | Default | Where used | Notes |
+|---|---|---|---|---|
+| ROUTING_MODE | No | report | pipelines/flows/project_pipeline.py, pipelines/tasks/routing.py | Only `report` is accepted for now; `enforce` is rejected until DATA 06 makes the gold models act on the snapshot. Validated by project_pipeline before its first dbt call, so other flows ignore the value. In projects that keep the station inventory (respira_gold), right after the registry and catalog sync and before the project's main models, project_pipeline freezes every station's publication decision into `respira_control.station_routing` and passes the snapshot id to dbt as the `routing_run_id` var. `report` writes and reports the snapshot without changing outputs. Unreadable control tables, duplicate codes or ids, invalid policies and public station policies for codes missing from the catalog (most likely a typo) fail the run before the main models run, while a private policy for a code not yet in the catalog is accepted; the project's seeds and the inventory sync have already run by then. A Prefect retry reuses its first snapshot and logs a warning with counts if the catalog has changed since. |
+
 ## Inference and Backfill
 
 | Variable | Required | Default | Where used | Notes |
