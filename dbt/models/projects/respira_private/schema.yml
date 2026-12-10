@@ -97,3 +97,94 @@ models:
             interval: 1
             datepart: hour
             group_by_columns: ["station_id"]
+
+  # Private only: no respira_gold counterpart, never published. See the model
+  # header and README.md.
+  - name: respira_private__station_environment_readings
+    description: >
+      Hourly environmental readings for every air-quality station that reports
+      them (relation respira_private.station_environment_readings): CO2, VOC
+      index, NOx index, temperature and humidity, each the mean of the hour's
+      canonical silver samples. Served to institutions only. One row per
+      station and hour with at least one sample; nothing is filled, so hours
+      without samples have no row and a variable without samples is null.
+      Joins station_readings_gold on (station_id, date_localtime).
+    columns:
+      - name: id
+        description: "Surrogate key of (station_id, date_localtime), built like station_readings_gold.id."
+        tests: [not_null, unique]
+      - name: station_id
+        description: "respira_private.stations.id (the shared station id, same as respira_gold)."
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('respira_private__stations')
+                field: id
+      - name: date_localtime
+        description: "Start of the hour (timestamptz), built like station_readings_gold.date_localtime."
+        tests: [not_null]
+      - name: co2
+        description: "CO2 in ppm (AirGradient rco2_corrected). Null when the hour has no CO2 sample."
+        tests:
+          # The bounds silver already enforces (variable_rules.csv).
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+                max_value: 10000
+          # Outdoor air does not go below ~400 ppm; a lower hourly mean points
+          # at sensor calibration. Warns only: the value is still served.
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 400
+              config:
+                severity: warn
+      - name: voc_index
+        description: "VOC index, 1-500 (Sensirion SGP41; 100 is the sensor's own 24 h average, not a concentration). Silver variable tvoc_index."
+        tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+                max_value: 500
+      - name: nox_index
+        description: "NOx index, 1-500 (Sensirion SGP41; not ppb). Silver variable nox_index."
+        tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 1
+                max_value: 500
+      - name: temperature_c
+        description: "Air temperature in °C. Silver forward-fills a missing temperature from the source's previous sample (allow_null=true); hours without any sample still have no row."
+        tests:
+          # The bounds silver already enforces (variable_rules.csv).
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: -100
+                max_value: 80
+          # Plausible for Paraguay, with margin for a sun-heated enclosure.
+          # Warns only.
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: -10
+                max_value: 60
+              config:
+                severity: warn
+      - name: humidity
+        description: "Relative humidity in % (silver variable hum), forward-filled in silver like temperature."
+        tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 100
+
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: ["station_id", "date_localtime"]
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "date_localtime = date_trunc('hour', date_localtime)"
+      # A row exists only because the hour had a sample.
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "coalesce(co2, voc_index, nox_index, temperature_c, humidity) is not null"
