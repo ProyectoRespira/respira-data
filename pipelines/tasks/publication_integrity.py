@@ -7,12 +7,12 @@ answers two questions about the run's routing snapshot
 * Metrics: how many stations the snapshot made public, private and private by
   default; how many of them gold may publish right now; how many stations gold
   actually holds, and how many of those it may not publish; and how many
-  visibility reconciliations failed. They go to the run log as one line and to
-  a Prefect artifact, like the routing snapshot's own counts.
+  visibility reconciliations are still pending. They go to the run log as one
+  line and to a Prefect artifact, like the routing snapshot's own counts.
 * Gate: in ``enforce`` mode the run fails when gold holds a station that the
   snapshot does not publish, a reading dated before its station's
-  publish_from, a failed reconciliation, or when a blocking dbt integrity test
-  failed. dbt test failures alone only alert (project_pipeline), so without
+  publish_from, a reconciliation still pending, or when a blocking dbt
+  integrity test failed. dbt test failures alone only alert (project_pipeline), so without
   this gate a private station in gold would leave the run green.
 
 A station is publishable in a run when its snapshot decision is public and its
@@ -23,6 +23,13 @@ model gold is built from, so a bug in that model cannot hide its own leak.
 
 In ``report`` mode gold still publishes every station by design: the gate
 never fails, and the counts show what enforce would remove.
+
+Pending reconciliations come from DATA 07's work log,
+ops.gold_visibility_reconciliation: a row stays pending (applied_at null)
+until a gold build rebuilt its windows and verified them, so a row still
+pending when this gate runs, after the reconciliation of the run, is a
+reconciliation that failed. Without that table (before DATA 07) the count is
+0 and the table is reported as missing.
 
 Logs, errors and the artifact carry counts, the run id and the mode only.
 Station codes, coordinates, measurements and policy reasons never leave the
@@ -69,7 +76,6 @@ STATION_RELATIONS = (
 
 _SCHEMA_NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
-_STAGE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
 class PublicationIntegrityError(RuntimeError):
@@ -102,8 +108,9 @@ class PublicationMetrics:
     gold_readings_before_publish_from: int
     gold_feature_stations_not_publishable: int
     gold_features_before_publish_from: int
-    # From ops.station_reconciliation_failure.
-    reconciliation_failures: int
+    # From ops.gold_visibility_reconciliation (DATA 07): entries for this
+    # project not yet applied.
+    reconciliations_pending: int
     # Relations the counts could not cover because they do not exist.
     missing_relations: tuple[str, ...] = field(default=())
 
@@ -139,7 +146,7 @@ _COUNT_FIELDS = (
     "gold_readings_before_publish_from",
     "gold_feature_stations_not_publishable",
     "gold_features_before_publish_from",
-    "reconciliation_failures",
+    "reconciliations_pending",
 )
 
 
@@ -192,19 +199,14 @@ _SNAPSHOT_SQL = text(
     """
 )
 
-_RECONCILIATION_FAILURES_SQL = text(
-    """
-    select count(*)
-    from ops.station_reconciliation_failure
-    where routing_run_id = :run_id
-    """
-)
+RECONCILIATION_WORK_LOG = "ops.gold_visibility_reconciliation"
 
-_INSERT_RECONCILIATION_FAILURE_SQL = text(
-    """
-    insert into ops.station_reconciliation_failure
-        (routing_run_id, project_code, stage, station_id, error)
-    values (:run_id, :project_code, :stage, :station_id, :error)
+_PENDING_RECONCILIATIONS_SQL = text(
+    f"""
+    select count(*)
+    from {RECONCILIATION_WORK_LOG}
+    where project_code = :project_code
+      and applied_at is null
     """
 )
 
@@ -264,7 +266,7 @@ def _existing(connection, relations: Iterable[str]) -> set[str]:
 
 
 def collect_publication_metrics(
-    engine: Engine, *, run_id: str, schema_name: str
+    engine: Engine, *, run_id: str, schema_name: str, project_code: str | None = None
 ) -> PublicationMetrics:
     """Count the snapshot's decisions and what gold holds against them.
 
@@ -274,6 +276,7 @@ def collect_publication_metrics(
     bound parameters, and nothing chains to them.
     """
     _check_run_id(run_id)
+    project_code = project_code or schema_name
     stations = _relation(schema_name, "stations")
     station_relations = {
         name: (_relation(schema_name, name), time_column)
@@ -299,7 +302,7 @@ def collect_publication_metrics(
                     connection,
                     [
                         stations,
-                        "ops.station_reconciliation_failure",
+                        RECONCILIATION_WORK_LOG,
                         *(relation for relation, _ in station_relations.values()),
                     ],
                 )
@@ -332,13 +335,13 @@ def collect_publication_metrics(
                         .one()
                     )
 
-                failures = 0
-                if "ops.station_reconciliation_failure" in existing:
-                    failures = connection.execute(
-                        _RECONCILIATION_FAILURES_SQL, params
+                pending = 0
+                if RECONCILIATION_WORK_LOG in existing:
+                    pending = connection.execute(
+                        _PENDING_RECONCILIATIONS_SQL, {"project_code": project_code}
                     ).scalar_one()
                 else:
-                    missing.append("ops.station_reconciliation_failure")
+                    missing.append(RECONCILIATION_WORK_LOG)
 
                 readings = per_relation.get("station_readings_gold", {})
                 features = per_relation.get("station_inference_features", {})
@@ -370,7 +373,7 @@ def collect_publication_metrics(
                     gold_features_before_publish_from=int(
                         features.get("rows_before_publish_from") or 0
                     ),
-                    reconciliation_failures=int(failures),
+                    reconciliations_pending=int(pending),
                     missing_relations=tuple(missing),
                 )
     except DATABASE_ERRORS as exc:
@@ -410,17 +413,17 @@ def integrity_problems(
 ) -> list[str]:
     """What makes the run fail, as count-only sentences. Empty when it passes.
 
-    Reconciliation failures fail any mode. Everything else only fails enforce:
-    report mode publishes every station on purpose.
+    Only enforce fails: report mode publishes every station on purpose, and
+    DATA 07 only reconciles enforce runs.
     """
     problems: list[str] = []
-    if metrics.reconciliation_failures:
-        problems.append(
-            f"{metrics.reconciliation_failures} station visibility "
-            "reconciliation step(s) failed"
-        )
     if not metrics.enforced:
         return problems
+    if metrics.reconciliations_pending:
+        problems.append(
+            f"{metrics.reconciliations_pending} gold visibility reconciliation(s) "
+            "still pending after the run"
+        )
     if metrics.gold_stations_not_publishable:
         problems.append(
             f"{metrics.gold_stations_not_publishable} station(s) in gold stations "
@@ -515,50 +518,6 @@ def _publish_artifact(metrics: PublicationMetrics, logger) -> None:
         )
 
 
-def record_reconciliation_failure(
-    engine: Engine,
-    *,
-    routing_run_id: str,
-    project_code: str,
-    stage: str,
-    error: BaseException,
-    station_id: int | None = None,
-) -> None:
-    """Hook for DATA 07: record one failed reconciliation step.
-
-    Stores the stable station id (never the code) and the error's class and
-    SQLSTATE (never its message). Recording is best effort and never raises:
-    the caller is already handling a failure and must re-raise its own.
-    """
-    _check_run_id(routing_run_id)
-    if not _STAGE.fullmatch(stage):
-        raise ValueError("stage must be a short lowercase identifier")
-    if not _SCHEMA_NAME.fullmatch(project_code):
-        raise ValueError("project_code must be a lowercase identifier")
-    if isinstance(error, DATABASE_ERRORS):
-        description = describe_database_error(error)
-    else:
-        description = type(error).__name__
-    try:
-        with engine.begin() as connection:
-            connection.execute(
-                _INSERT_RECONCILIATION_FAILURE_SQL,
-                {
-                    "run_id": routing_run_id,
-                    "project_code": project_code,
-                    "stage": stage,
-                    "station_id": station_id,
-                    "error": description,
-                },
-            )
-    except DATABASE_ERRORS as exc:
-        get_run_logger().warning(
-            "Unable to record a reconciliation failure for routing run %s: %s",
-            routing_run_id,
-            describe_database_error(exc),
-        )
-
-
 @task(
     name="check_publication_integrity",
     **({"cache_policy": NO_CACHE} if NO_CACHE is not None else {}),
@@ -568,17 +527,21 @@ def report_publication_integrity(
     *,
     routing_run_id: str,
     schema_name: str,
+    project_code: str | None = None,
     test_run_results: Mapping[str, Any] | None = None,
 ) -> PublicationMetrics:
     """Log and publish the run's publication metrics, then gate on them.
 
-    Call after the publishing project's dbt tests (and after DATA 07's
-    reconciliation), passing the loaded run_results of that test command so
-    blocking dbt integrity tests can fail the run too.
+    Call once the publishing project's dbt tests ran and DATA 07's
+    reconciliation was applied, passing the loaded run_results of that test
+    command so blocking dbt integrity tests can fail the run too.
     """
     logger = get_run_logger()
     metrics = collect_publication_metrics(
-        engine, run_id=routing_run_id, schema_name=schema_name
+        engine,
+        run_id=routing_run_id,
+        schema_name=schema_name,
+        project_code=project_code,
     )
     logger.info(metrics_log_line(metrics))
     if not metrics.enforced and metrics.leaks:

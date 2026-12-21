@@ -314,7 +314,7 @@ def test_private_credential_cannot_write(live, sql):
         "is_public, reason, updated_by) values ('X', false, 'r', 'u')",
         "select nextval('respira_control.station_id_seq')",
         "create table respira_control.mine (x int)",
-        "select * from ops.station_reconciliation_failure",
+        "select * from ops.dbt_run_audit",
     ],
 )
 def test_private_credential_cannot_reach_control_or_ops(live, sql):
@@ -322,4 +322,4 @@ def test_private_credential_cannot_reach_control_or_ops(live, sql):
 
 
 def test_neither_credential_can_read_ops(live):
-    _denied(live.backend, "select * from ops.station_reconciliation_failure")
+    _denied(live.backend, "select * from ops.dbt_run_audit")

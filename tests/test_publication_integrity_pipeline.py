@@ -12,6 +12,7 @@ which DATA 06/07 are changing in parallel. To enable after rebasing on them:
            engine,
            routing_run_id=routing.run_id,
            schema_name=project.schema_name,
+           project_code=project.project_code,
            test_run_results=load_run_results(test_result.run_results_path)
            if test_result.run_results_path
            else {},

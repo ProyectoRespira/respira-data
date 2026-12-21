@@ -18,7 +18,7 @@ What is pinned here, against the real DDL, view and routing code:
 * ids: the registry refuses to change, reuse or delete one, and no policy
   transition touches them;
 * the gate: in enforce mode a private station, a reading before publish_from or
-  a failed reconciliation fails the run; report mode only counts;
+  a reconciliation left pending fails the run; report mode only counts;
 * logs, artifacts and errors carry no station code, coordinate or measurement.
 """
 
@@ -34,7 +34,6 @@ from pipelines.tasks.publication_integrity import (
     PublicationIntegrityError,
     check_publication_integrity,
     collect_publication_metrics,
-    record_reconciliation_failure,
 )
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -430,35 +429,41 @@ def test_report_mode_counts_but_never_fails(wh):
     check_publication_integrity(metrics, ["publication_integrity_x"])
 
 
-def test_failed_reconciliation_fails_any_mode_and_stores_no_code(wh):
-    run_id = _public_and_private(wh, "report")
-    try:
-        wh.execute(
-            "insert into respira_control.station_id_registry (station_code, "
-            "station_id) values ('PRIV-SECRET', :id)",
-            {"id": wh.station_id("PRIV")},
-        )
-    except IntegrityError as exc:
-        error = exc
-    record_reconciliation_failure(
-        wh.engine,
-        routing_run_id=run_id,
-        project_code="respira_gold",
-        stage="delete_readings",
-        station_id=wh.station_id("PRIV"),
-        error=error,
+def test_reconciliation_left_pending_fails_enforce(wh):
+    run_id = _public_and_private(wh, "enforce")
+    # DATA 07's work log: a reconciliation stays pending until a gold build
+    # rebuilt and verified its windows.
+    wh.execute(
+        "insert into ops.gold_visibility_reconciliation "
+        "(project_code, routing_run_id, removed_station_ids) "
+        "values ('pi_gold', :r, array[:id]::bigint[])",
+        {"r": run_id, "id": wh.station_id("PRIV")},
     )
-
-    stored = wh.rows("select * from ops.station_reconciliation_failure")
-    assert len(stored) == 1
-    assert stored[0]["station_id"] == wh.station_id("PRIV")
-    assert stored[0]["error"].startswith("UniqueViolation, SQLSTATE 23505")
-    assert "PRIV" not in repr(stored)
-
     metrics = _metrics(wh, run_id)
-    assert metrics.reconciliation_failures == 1
-    with pytest.raises(PublicationIntegrityError, match="reconciliation"):
+    assert metrics.reconciliations_pending == 1
+    with pytest.raises(PublicationIntegrityError, match="still pending"):
         check_publication_integrity(metrics)
+
+    wh.execute("update ops.gold_visibility_reconciliation set applied_at = now()")
+    check_publication_integrity(_metrics(wh, run_id))
+
+
+def test_other_projects_pending_reconciliations_do_not_count(wh):
+    run_id = _public_and_private(wh, "enforce")
+    wh.execute(
+        "insert into ops.gold_visibility_reconciliation "
+        "(project_code, routing_run_id) values ('other_project', :r)",
+        {"r": run_id},
+    )
+    assert _metrics(wh, run_id).reconciliations_pending == 0
+
+
+def test_without_the_reconciliation_work_log_nothing_is_pending(wh):
+    run_id = _public_and_private(wh, "enforce")
+    wh.execute("drop table ops.gold_visibility_reconciliation")
+    metrics = _metrics(wh, run_id)
+    assert metrics.reconciliations_pending == 0
+    assert metrics.missing_relations == ("ops.gold_visibility_reconciliation",)
 
 
 def test_missing_snapshot_fails(wh):

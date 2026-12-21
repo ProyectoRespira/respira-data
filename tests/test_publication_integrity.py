@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import logging
 import re
-from contextlib import contextmanager
 from dataclasses import fields, replace
 from unittest.mock import MagicMock, patch
 
@@ -24,9 +23,7 @@ from pipelines.tasks.publication_integrity import (
     integrity_problems,
     metrics_log_line,
     metrics_markdown,
-    record_reconciliation_failure,
 )
-from sqlalchemy.exc import OperationalError
 
 
 def _metrics(**overrides) -> PublicationMetrics:
@@ -46,7 +43,7 @@ def _metrics(**overrides) -> PublicationMetrics:
         "gold_readings_before_publish_from": 0,
         "gold_feature_stations_not_publishable": 0,
         "gold_features_before_publish_from": 0,
-        "reconciliation_failures": 0,
+        "reconciliations_pending": 0,
     }
     values.update(overrides)
     return PublicationMetrics(**values)
@@ -84,10 +81,10 @@ def test_report_mode_never_fails_on_what_gold_publishes(leak):
     assert integrity_problems(metrics, ["publication_integrity_x"]) == []
 
 
-@pytest.mark.parametrize("mode", ["report", "enforce"])
-def test_failed_reconciliation_fails_any_mode(mode):
-    with pytest.raises(PublicationIntegrityError, match="1 station visibility"):
-        check_publication_integrity(_metrics(mode=mode, reconciliation_failures=1))
+def test_pending_reconciliation_fails_enforce_only():
+    with pytest.raises(PublicationIntegrityError, match="1 gold visibility"):
+        check_publication_integrity(_metrics(reconciliations_pending=1))
+    check_publication_integrity(_metrics(mode="report", reconciliations_pending=1))
 
 
 def test_blocking_dbt_tests_fail_enforce():
@@ -97,7 +94,7 @@ def test_blocking_dbt_tests_fail_enforce():
 
 def test_every_problem_is_reported_at_once():
     problems = integrity_problems(
-        _metrics(**dict.fromkeys(LEAK_FIELDS, 1), reconciliation_failures=1),
+        _metrics(**dict.fromkeys(LEAK_FIELDS, 1), reconciliations_pending=1),
         ["publication_integrity_a"],
     )
     assert len(problems) == len(LEAK_FIELDS) + 2
@@ -172,110 +169,6 @@ def test_markdown_has_counts_only():
     for row in table[1:]:
         assert re.fullmatch(r"\| [a-z_]+ \| \d+ \|", row), row
     assert "respira_gold.x" not in markdown
-
-
-# ---------------------------------------------------------------------------
-# Reconciliation failure hook
-# ---------------------------------------------------------------------------
-
-
-class _Recorder:
-    def __init__(self, fail_with: Exception | None = None) -> None:
-        self.params: list[dict] = []
-        self.fail_with = fail_with
-
-    def execute(self, statement, params):
-        if self.fail_with is not None:
-            raise self.fail_with
-        self.params.append(params)
-
-
-def _engine(recorder: _Recorder):
-    @contextmanager
-    def begin():
-        yield recorder
-
-    engine = MagicMock()
-    engine.begin = begin
-    return engine
-
-
-def test_reconciliation_failure_stores_class_not_message():
-    recorder = _Recorder()
-    record_reconciliation_failure(
-        _engine(recorder),
-        routing_run_id="run-1",
-        project_code="respira_gold",
-        stage="delete_readings",
-        station_id=42,
-        error=ValueError("station PRIV-SECRET at -25.3,-57.6 had pm 417"),
-    )
-    assert recorder.params == [
-        {
-            "run_id": "run-1",
-            "project_code": "respira_gold",
-            "stage": "delete_readings",
-            "station_id": 42,
-            "error": "ValueError",
-        }
-    ]
-
-
-def test_reconciliation_failure_describes_database_errors_without_parameters():
-    recorder = _Recorder()
-    error = OperationalError(
-        "delete from x where code = %(c)s", {"c": "PRIV-SECRET"}, Exception("boom")
-    )
-    record_reconciliation_failure(
-        _engine(recorder),
-        routing_run_id="run-1",
-        project_code="respira_gold",
-        stage="rebuild_aggregates",
-        error=error,
-    )
-    assert "PRIV-SECRET" not in repr(recorder.params)
-    assert recorder.params[0]["error"] == "Exception"
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "message"),
-    [
-        ({"stage": "Delete Readings"}, "stage"),
-        ({"stage": "PRIV-SECRET"}, "stage"),
-        ({"routing_run_id": "x y"}, "snapshot id"),
-        ({"project_code": "PRIV-SECRET"}, "project_code"),
-    ],
-)
-def test_reconciliation_failure_rejects_free_text(kwargs, message):
-    arguments = {
-        "routing_run_id": "run-1",
-        "project_code": "respira_gold",
-        "stage": "delete_readings",
-        "error": ValueError(),
-    }
-    arguments.update(kwargs)
-    with pytest.raises(ValueError, match=message):
-        record_reconciliation_failure(_engine(_Recorder()), **arguments)
-
-
-def test_recording_never_masks_the_original_failure(caplog):
-    recorder = _Recorder(
-        fail_with=OperationalError("insert", {"c": "PRIV-SECRET"}, Exception("down"))
-    )
-    logger = logging.getLogger("test-pi-record")
-    with (
-        patch.object(pi, "get_run_logger", return_value=logger),
-        caplog.at_level("WARNING", logger="test-pi-record"),
-    ):
-        record_reconciliation_failure(
-            _engine(recorder),
-            routing_run_id="run-1",
-            project_code="respira_gold",
-            stage="delete_readings",
-            error=ValueError(),
-        )
-    assert "Unable to record a reconciliation failure" in caplog.text
-    assert "PRIV-SECRET" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
