@@ -57,6 +57,8 @@ Alertas:
 - `pipelines/flows/canonical_measurement_queue_cutover.py:canonical_measurement_queue_cutover`
 - `pipelines/flows/project_inference.py:project_inference`
 - `pipelines/flows/project_pipeline.py:project_pipeline`
+- `pipelines/flows/source_policy_initial_load.py:source_policy_initial_load` (manual, rollout DATA 09; dry run por defecto)
+- `pipelines/flows/routing_cutover_check.py:routing_cutover_check` (manual, solo lectura; gate del cutover de routing)
 
 ## Ejecución local
 

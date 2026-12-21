@@ -165,6 +165,22 @@ main() {
     "" \
     --concurrency-limit 1 \
     --collision-strategy ENQUEUE
+  # Manual, one-off routing cutover steps (DATA 09). The load defaults to
+  # dry_run=true; the check only reads.
+  deploy_flow \
+    "pipelines/flows/source_policy_initial_load.py:source_policy_initial_load" \
+    "source-policy-initial-load" \
+    "${PREFECT_CANONICAL_WORK_POOL}" \
+    "" \
+    --concurrency-limit 1 \
+    --collision-strategy ENQUEUE
+  deploy_flow \
+    "pipelines/flows/routing_cutover_check.py:routing_cutover_check" \
+    "routing-cutover-check" \
+    "${PREFECT_CANONICAL_WORK_POOL}" \
+    "" \
+    --concurrency-limit 1 \
+    --collision-strategy ENQUEUE
   deploy_flow \
     "pipelines/flows/canonical_shadow_publish.py:canonical_shadow_publish" \
     "canonical-shadow-publish" \

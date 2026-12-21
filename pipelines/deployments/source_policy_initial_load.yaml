@@ -1,0 +1,16 @@
+name: source-policy-initial-load
+entrypoint: pipelines/flows/source_policy_initial_load.py:source_policy_initial_load
+work_pool:
+  name: canonical
+# One-off rollout step (DATA 09). Runs as a dry run unless dry_run is set to
+# false explicitly. actor (the operator's email) has no default on purpose.
+parameters:
+  dry_run: true
+  force: false
+concurrency_limit:
+  limit: 1
+  collision_strategy: ENQUEUE
+tags:
+  - ops
+  - rollout
+  - maintenance
