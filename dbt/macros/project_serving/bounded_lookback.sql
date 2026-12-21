@@ -40,7 +40,7 @@
   the planner sees constants (an index range scan on the measurements) rather
   than a subquery it has to guess about.
 -#}
-{% macro project_serving_incremental_window() -%}
+{% macro project_serving_incremental_window(rebuild_stations=[]) -%}
   {%- if not execute -%}
     {{- return({'start': "'1970-01-01'::timestamptz", 'since': "'1970-01-01'::timestamptz"}) -}}
   {%- endif -%}
@@ -51,7 +51,14 @@
     )
     select
       start::text as start,
-      (date_trunc('hour', start) - interval '48 hours')::text as since
+      (
+        date_trunc('hour', least(
+          start
+          {%- if rebuild_stations %},
+          (select min(rebuild_from) from {{ gold_rebuild_station_values(rebuild_stations) }} as w(station_id, rebuild_from))
+          {%- endif %}
+        )) - interval '48 hours'
+      )::text as since
     from lookback
   {%- endset -%}
   {%- set row = run_query(query).rows[0] -%}

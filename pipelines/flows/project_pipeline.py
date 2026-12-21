@@ -26,7 +26,15 @@ from pipelines.tasks.gates import (
     should_alert_on_tests,
 )
 from pipelines.tasks.notifications import notify_dbt_tests_failed, notify_flow_failure
-from pipelines.tasks.routing import snapshot_station_routing, validate_routing_mode
+from pipelines.tasks.reconciliation import (
+    apply_gold_reconciliation,
+    prepare_gold_reconciliation,
+)
+from pipelines.tasks.routing import (
+    RoutingSnapshot,
+    snapshot_station_routing,
+    validate_routing_mode,
+)
 from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -154,6 +162,43 @@ def _build_project(
         ctx.pop("selector", None)
 
 
+def _build_reconciled_project(
+    settings,
+    engine,
+    project: ProjectConfig,
+    ctx,
+    logger,
+    *,
+    routing: RoutingSnapshot,
+    dbt_vars: dict[str, object] | None,
+    dbt_built: set[str],
+) -> None:
+    """Build the routed project and reconcile it to the snapshot (DATA 07).
+
+    Before the build: delete what the snapshot forbids and plan the history to
+    rebuild (pending work from failed earlier runs included). The build
+    rebuilds it through the gold_rebuild var. After it: verify, and only then
+    record the snapshot as applied. Any failure leaves the snapshot unapplied
+    and fails the run; the next run picks up the pending work.
+    """
+    plan = prepare_gold_reconciliation(engine, project, routing)
+    logger.info(plan.log_line())
+    _build_project(
+        settings,
+        engine,
+        project,
+        ctx,
+        logger,
+        dbt_vars={**(dbt_vars or {}), **plan.dbt_vars()},
+    )
+    dbt_built.add(project.project_code)
+    apply_gold_reconciliation(engine, project, routing, plan)
+    logger.info(
+        "Gold reconciled to routing snapshot run_id=%s; snapshot marked applied",
+        routing.run_id,
+    )
+
+
 class ProjectPipelineError(RuntimeError):
     """One or more projects failed to build or to run inference.
 
@@ -248,6 +293,7 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         # run before the main models, but the seeds and the inventory sync
         # above have already run.
         dbt_vars: dict[str, object] | None = None
+        routing: RoutingSnapshot | None = None
         if any(current.dbt_station_inventory_selector for current in projects):
             routing = snapshot_station_routing(
                 engine,
@@ -271,9 +317,15 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         # private would publish stations under ids that disagree with the
         # registry. So a downstream project is skipped, not built, when the
         # root project did not build.
+        #
+        # In enforce mode the routed project (gold) is also reconciled to the
+        # snapshot around its build (DATA 07). Its dbt build is what private
+        # needs; a reconciliation that fails after it still fails the run and
+        # skips gold's inference, but does not skip private.
         built: set[str] = set()
+        dbt_built: set[str] = set()
         for current in prepared:
-            if current is not project and project.project_code not in built:
+            if current is not project and project.project_code not in dbt_built:
                 message = (
                     f"dbt project stage skipped for {current.project_code}: "
                     f"{project.project_code} did not build"
@@ -282,9 +334,26 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
                 failures.append(message)
                 continue
             try:
-                _build_project(
-                    settings, engine, current, ctx, logger, dbt_vars=dbt_vars
-                )
+                if (
+                    routing is not None
+                    and routing.enforced
+                    and current.dbt_station_inventory_selector
+                ):
+                    _build_reconciled_project(
+                        settings,
+                        engine,
+                        current,
+                        ctx,
+                        logger,
+                        routing=routing,
+                        dbt_vars=dbt_vars,
+                        dbt_built=dbt_built,
+                    )
+                else:
+                    _build_project(
+                        settings, engine, current, ctx, logger, dbt_vars=dbt_vars
+                    )
+                    dbt_built.add(current.project_code)
             except Exception as exc:  # noqa: BLE001
                 _alert_project_failure(ctx, current, str(exc), logger)
                 failures.append(str(exc))

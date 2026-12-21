@@ -163,6 +163,14 @@ applied. The bootstrap adds that constraint to an existing table too
 (`NOT VALID`, then validated), so a stored row that breaks it fails the
 bootstrap.
 
+`applied_at` is set by the gold visibility reconciliation
+(`pipelines/tasks/reconciliation.py`, DATA 07), in `ROUTING_MODE=enforce`
+only, after the gold build that follows the snapshot succeeded and gold was
+verified to hold nothing the snapshot forbids. The most recent applied enforce
+run is the baseline the next reconciliation diffs against. A failed or
+unverified run stays unapplied. Runs taken by `canonical_measurement_backfill`
+or `dbt_build` in enforce mode are never applied.
+
 The project pipeline writes one snapshot per flow run
 (`pipelines/tasks/routing.py`, DATA 04) and validates it first. Among other
 checks, a **public** `station_publication_policy` row whose code is missing

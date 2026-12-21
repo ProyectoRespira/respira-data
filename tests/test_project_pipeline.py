@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pipelines.config.projects import ProjectConfig
 from pipelines.flows import project_pipeline as pipeline_module
+from pipelines.tasks.reconciliation import ReconciliationPlan
 from pipelines.tasks.routing import RoutingSnapshot, RoutingSnapshotError
 
 ROUTING_VARS = {"routing_run_id": "flow-run-1"}
@@ -667,38 +669,122 @@ def test_project_pipeline_runs_respira_private_after_gold_in_the_same_run(
     engine.dispose.assert_called_once_with()
 
 
-def test_project_pipeline_in_enforce_mode_tells_dbt_to_route(mock_routing_snapshot):
-    order: list[str] = []
-    audited: list[str] = []
-    patches = _registered_projects_pipeline_patches(order, audited)
-    settings = _make_settings()
-    settings.ROUTING_MODE = "enforce"
-    patches["get_settings"] = MagicMock(return_value=settings)
-    mock_routing_snapshot.return_value = RoutingSnapshot(
+def _enforce_snapshot() -> RoutingSnapshot:
+    return RoutingSnapshot(
         run_id="flow-run-1",
         mode="enforce",
         public_count=3,
         private_count=2,
         default_private_count=1,
     )
-    enforce_vars = {"routing_run_id": "flow-run-1", "routing_mode": "enforce"}
+
+
+def _run_enforced_pipeline(mock_routing_snapshot, *, apply_error=None):
+    order: list[str] = []
+    audited: list[str] = []
+    patches = _registered_projects_pipeline_patches(order, audited)
+    settings = _make_settings()
+    settings.ROUTING_MODE = "enforce"
+    patches["get_settings"] = MagicMock(return_value=settings)
+    mock_routing_snapshot.return_value = _enforce_snapshot()
+    plan = ReconciliationPlan(
+        routing_run_id="flow-run-1",
+        pending_ids=(7,),
+        station_windows=((5, datetime(2026, 1, 1, tzinfo=UTC)),),
+    )
 
     def _run(_settings, selector, vars_payload=None):
-        order.append(f"run:{selector}:{vars_payload}")
+        order.append(f"run:{selector}:{sorted((vars_payload or {}).keys())}")
         return _make_result("success", f"dbt run {selector}")
 
+    def _prepare(_engine, project, snapshot):
+        order.append(f"reconcile:prepare:{project.project_code}:{snapshot.mode}")
+        return plan
+
+    def _apply(_engine, project, snapshot, applied_plan):
+        assert applied_plan is plan
+        order.append(f"reconcile:apply:{project.project_code}")
+        if apply_error:
+            raise apply_error
+
+    patches["dbt_test_selector"] = MagicMock(
+        side_effect=lambda _s, selector, vars_payload=None: (
+            order.append(f"test:{selector}") or _make_result("success", "dbt test")
+        )
+    )
     with patch.multiple(
         pipeline_module,
         get_engine=MagicMock(return_value=MagicMock()),
         dbt_run_selector=MagicMock(side_effect=_run),
+        prepare_gold_reconciliation=MagicMock(side_effect=_prepare),
+        apply_gold_reconciliation=MagicMock(side_effect=_apply),
+        **patches,
+    ):
+        if apply_error:
+            with pytest.raises(pipeline_module.ProjectPipelineError):
+                _call_flow(
+                    pipeline_module.project_pipeline, project_code="respira_gold"
+                )
+        else:
+            _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+    return order, patches
+
+
+def test_project_pipeline_in_enforce_mode_reconciles_gold_around_its_build(
+    mock_routing_snapshot,
+):
+    order, patches = _run_enforced_pipeline(mock_routing_snapshot)
+
+    assert mock_routing_snapshot.call_args.kwargs["mode"] == "enforce"
+    assert mock_routing_snapshot.call_args.kwargs["min_public_stations"] == 1
+    rebuild_vars = ["gold_rebuild", "routing_mode", "routing_run_id"]
+    assert order[order.index("inventory:respira_gold") :] == [
+        "inventory:respira_gold",
+        "reconcile:prepare:respira_gold:enforce",
+        f"run:project_respira_gold:{rebuild_vars}",
+        "test:project_respira_gold_tests",
+        "reconcile:apply:respira_gold",
+        # Private routes nothing and rebuilds nothing.
+        "run:project_respira_private:['routing_mode', 'routing_run_id']",
+        "test:project_respira_private_tests",
+        "inference:respira_gold",
+    ]
+    patches["notify_flow_failure"].assert_not_called()
+
+
+def test_failed_reconciliation_fails_the_run_and_skips_gold_inference(
+    mock_routing_snapshot,
+):
+    from pipelines.tasks.reconciliation import ReconciliationError
+
+    order, patches = _run_enforced_pipeline(
+        mock_routing_snapshot,
+        apply_error=ReconciliationError("respira_gold still holds rows"),
+    )
+
+    # Gold's dbt build succeeded, so private (which only needs gold's id map)
+    # is built; gold's forecasts are not run on an unverified gold.
+    assert "run:project_respira_private:['routing_mode', 'routing_run_id']" in order
+    assert "inference:respira_gold" not in order
+    patches["notify_flow_failure"].assert_called_once()
+
+
+def test_report_mode_never_reconciles(mock_routing_snapshot):
+    order: list[str] = []
+    audited: list[str] = []
+    patches = _registered_projects_pipeline_patches(order, audited)
+    prepare = MagicMock()
+    with patch.multiple(
+        pipeline_module,
+        get_engine=MagicMock(return_value=MagicMock()),
+        dbt_run_selector=MagicMock(return_value=_make_result("success", "dbt run")),
+        prepare_gold_reconciliation=prepare,
+        apply_gold_reconciliation=MagicMock(),
         **patches,
     ):
         _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
 
-    assert mock_routing_snapshot.call_args.kwargs["mode"] == "enforce"
-    assert mock_routing_snapshot.call_args.kwargs["min_public_stations"] == 1
-    assert f"run:project_respira_gold:{enforce_vars}" in order
-    assert f"test:project_respira_gold_tests:{enforce_vars}" in order
+    prepare.assert_not_called()
 
 
 def test_project_pipeline_skips_respira_private_when_gold_run_fails(

@@ -5,20 +5,24 @@
   history, and with the incremental lookback an hour skipped while a station is
   held would never be filled in afterwards.
 
-  Incremental runs write the hours from `start` (newest stored hour minus two
-  days) and read the hourly chain from `since`, 48 hours earlier, so the 6h
-  and 24h windows below see the same rows a full build would. See
-  bounded_lookback.sql.
-
   published_only (respira_gold with ROUTING_MODE=enforce): only stations in
   int_published_stations, and only hours from their publish_from on. The
   hourly chain upstream already drops what was measured before publish_from;
   this is the same rule applied where the rows are written. Rows already in the
   incremental table are not deleted here: that is the reconciliation step's
   job (DATA 07).
+
+  rebuild_stations ([[station_id, from], ...], gold_rebuild.sql): besides the
+  usual two-day lookback, recompute these stations from `from` on. The
+  reconciliation step uses it to backfill a station that became public.
+
+  Incremental runs write the hours from `start` (newest stored hour minus two
+  days, plus each rebuild station from its `from`) and read the hourly chain
+  from `since`, 48 hours before the oldest of those, so the 6h and 24h windows
+  below see the same rows a full build would. See bounded_lookback.sql.
 -#}
-{% macro project_serving_station_readings_gold(project_code, only_active_stations=true, published_only=false) -%}
-{%- set window = project_serving_incremental_window() if is_incremental() else none -%}
+{% macro project_serving_station_readings_gold(project_code, only_active_stations=true, published_only=false, rebuild_stations=[]) -%}
+{%- set window = project_serving_incremental_window(rebuild_stations) if is_incremental() else none -%}
 {%- if not execute -%}
   {#- Render the bounded chain at parse time too, so dbt records its refs. -#}
   {%- do project_serving_upstream(project_code, 'int_station_hourly_aqi', "null::timestamptz") -%}
@@ -119,5 +123,13 @@ select
 from stats
 {%- if window %}
 where date_localtime >= {{ window.start }}
+  {%- if rebuild_stations %}
+   or exists (
+     select 1
+     from {{ gold_rebuild_station_values(rebuild_stations) }} as w(station_id, rebuild_from)
+     where w.station_id = stats.station_id
+       and stats.date_localtime >= w.rebuild_from
+   )
+  {%- endif %}
 {%- endif %}
 {%- endmacro %}

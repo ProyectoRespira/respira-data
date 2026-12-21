@@ -199,7 +199,9 @@ def test_social_in_enforce_mode_only_uses_published_stations(warehouse):
     from pipelines.tasks import social
 
     snapshot = warehouse.snapshot("enforce")
-    warehouse.build_gold(snapshot, full_refresh=True)
+    warehouse.reset_gold_incrementals()
+    # Social only posts from a gold reconciled to a snapshot (DATA 07).
+    warehouse.reconcile_and_build(snapshot)
     pub, priv = warehouse.station_id("PUB"), warehouse.station_id("PRIV")
     with warehouse.engine.begin() as conn:
         conn.execute(

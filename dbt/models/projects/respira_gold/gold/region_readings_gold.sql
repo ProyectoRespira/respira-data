@@ -1,10 +1,14 @@
 {{ config(
   materialized='incremental',
   unique_key=['region_id','date_utc'],
-  incremental_strategy='merge'
+  incremental_strategy='merge',
+  pre_hook="{{ gold_rebuild_delete_region_rows() }}"
 ) }}
 
 {%- set region_station_freshness_hours = var('region_station_freshness_hours', 6) -%}
+{#- Regions to recompute over older dates (DATA 07, gold_rebuild.sql); their
+    rows in the window are deleted by the pre-hook first. -#}
+{%- set rebuild_regions = gold_rebuild_windows()['regions'] -%}
 
 with station_regions as (
   select
@@ -27,6 +31,14 @@ target_hours as (
   where sr.date_localtime >= (
     select coalesce(max(date_utc), '1970-01-01'::timestamptz) from {{ this }}
   ) - interval '2 days'
+  {%- if rebuild_regions %}
+     or exists (
+       select 1
+       from {{ gold_rebuild_region_values(rebuild_regions) }} as w(region_id, rebuild_from, rebuild_to)
+       where w.region_id = sr_map.region_id
+         and sr.date_localtime between w.rebuild_from and w.rebuild_to
+     )
+  {%- endif %}
   {% endif %}
 ),
 
