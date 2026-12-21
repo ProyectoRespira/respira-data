@@ -26,6 +26,12 @@ class RuntimeSettings(BaseSettings):
     # BACKEND_DB_ROLE out of that schema; the two must be different roles.
     BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
 
+    # Role respira-webapp runs its Django migrations as. The bootstrap and the
+    # stations post-hook grant it SELECT on respira_gold.stations and
+    # respira_control.station_id_registry only, which the webapp's station_code
+    # cutover gate (migration 0038) reads; nothing else, and no writes.
+    BACKEND_MIGRATION_DB_ROLE: str = "django_migrator"
+
     # How project runs act on the per-run station routing snapshot. "report"
     # writes and reports it without changing outputs; "enforce" makes
     # respira_gold publish only the snapshot's public stations, from their

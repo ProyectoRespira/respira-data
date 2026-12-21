@@ -39,6 +39,7 @@ identifiers and must be different roles. See docs/respira-control-contract.md.
 |---|---|---|---|---|
 | BACKEND_DB_ROLE | No | backenduser | pipelines/config/settings.py, pipelines/flows/warehouse_bootstrap.py | Public backend credential. Gets CRUD on respira_gold.station_overrides and the respira_control policy tables, append on the policy audit, read on the rest of respira_control; nothing on respira_private. |
 | BACKEND_PRIVATE_DB_ROLE | No | backend_private_reader | pipelines/config/settings.py, pipelines/flows/warehouse_bootstrap.py | Backend credential for private stations. Gets SELECT on respira_private (current and future relations) and nothing else. |
+| BACKEND_MIGRATION_DB_ROLE | No | django_migrator | pipelines/config/settings.py, pipelines/flows/warehouse_bootstrap.py, dbt/macros/grant_migration_select.sql | Role respira-webapp runs its Django migrations as. Gets SELECT on respira_gold.stations (re-granted by the stations post-hook) and respira_control.station_id_registry, which the webapp's station_code cutover gate reads, and nothing else; the bootstrap fails if it can read or write more. Skipped when the role does not exist. Must differ from the two backend roles. |
 
 ## Prefect API and Worker
 

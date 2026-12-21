@@ -524,6 +524,7 @@ def test_warehouse_bootstrap_validates_roles_before_any_ddl(
     class _Settings:
         BACKEND_DB_ROLE = backend_role
         BACKEND_PRIVATE_DB_ROLE = backend_private_role
+        BACKEND_MIGRATION_DB_ROLE = "django_migrator"
 
     monkeypatch.setattr(warehouse_bootstrap_flow, "get_settings", _Settings)
 
@@ -586,6 +587,7 @@ def _patch_bootstrap(monkeypatch, calls: list[str]):
         "ensure_respira_control_views",
         "ensure_station_registry_seed_table",
         "ensure_respira_gold_backend_grants",
+        "ensure_backend_migration_reads",
     ):
         if hasattr(warehouse_bootstrap_flow, name):
             monkeypatch.setattr(

@@ -4,6 +4,7 @@ from pipelines.compat import flow, get_run_logger
 from pipelines.config.projects import list_project_configs
 from pipelines.config.settings import get_settings
 from pipelines.tasks.db import (
+    ensure_backend_migration_reads,
     ensure_ops_audit_tables,
     ensure_project_inference_tables,
     ensure_respira_control,
@@ -22,7 +23,11 @@ def warehouse_bootstrap() -> None:
     settings = get_settings()
     # Both role names are interpolated into GRANTs. Check them before any DDL
     # runs, so a bad setting cannot leave the warehouse half bootstrapped.
-    validate_backend_roles(settings.BACKEND_DB_ROLE, settings.BACKEND_PRIVATE_DB_ROLE)
+    validate_backend_roles(
+        settings.BACKEND_DB_ROLE,
+        settings.BACKEND_PRIVATE_DB_ROLE,
+        settings.BACKEND_MIGRATION_DB_ROLE,
+    )
     engine = get_engine(settings)
 
     try:
@@ -73,6 +78,14 @@ def warehouse_bootstrap() -> None:
         # assign ids without it. Needs the respira_control schema.
         logger.info("Ensuring respira_control.station_id_registry_seed")
         ensure_station_registry_seed_table(engine)
+
+        # The webapp's migration role reads respira_gold.stations and the
+        # station registry for its station_code cutover gate, and nothing
+        # else. After respira_control, whose registry it grants on.
+        logger.info("Ensuring the webapp migration role's reads")
+        ensure_backend_migration_reads(
+            engine, migration_role=settings.BACKEND_MIGRATION_DB_ROLE
+        )
     finally:
         engine.dispose()
 

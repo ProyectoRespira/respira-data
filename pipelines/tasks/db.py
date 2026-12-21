@@ -19,6 +19,7 @@ RESPIRA_CONTROL_SQL = SQL_DIR / "05_respira_control.sql"
 RESPIRA_CONTROL_VIEWS_SQL = SQL_DIR / "06_respira_control_views.sql"
 STATION_REGISTRY_SEED_SQL = SQL_DIR / "07_station_registry_seed.sql"
 RESPIRA_GOLD_BACKEND_GRANTS_SQL = SQL_DIR / "08_respira_gold_backend_grants.sql"
+BACKEND_MIGRATION_READS_SQL = SQL_DIR / "09_backend_migration_reads.sql"
 logger = logging.getLogger(__name__)
 _DOLLAR_QUOTE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -272,7 +273,11 @@ def _validate_role_name(role: str, setting_name: str) -> str:
     return role
 
 
-def validate_backend_roles(backend_role: str, backend_private_role: str) -> None:
+def validate_backend_roles(
+    backend_role: str,
+    backend_private_role: str,
+    migration_role: str | None = None,
+) -> None:
     """Check both backend role settings before the bootstrap runs any SQL.
 
     warehouse_bootstrap calls this first, so a bad setting fails the flow before
@@ -289,6 +294,15 @@ def validate_backend_roles(backend_role: str, backend_private_role: str) -> None
             "BACKEND_DB_ROLE and BACKEND_PRIVATE_DB_ROLE must be different roles, "
             f"both are {backend_role!r}."
         )
+    if migration_role is not None:
+        _validate_role_name(migration_role, "BACKEND_MIGRATION_DB_ROLE")
+        if migration_role in (backend_role, backend_private_role):
+            # The migrator's failsafe would refuse every grant the backend
+            # roles need, and the backend roles' failsafes the migrator's.
+            raise ValueError(
+                "BACKEND_MIGRATION_DB_ROLE must differ from BACKEND_DB_ROLE and "
+                f"BACKEND_PRIVATE_DB_ROLE, got {migration_role!r}."
+            )
 
 
 def ensure_respira_control(
@@ -394,4 +408,31 @@ def ensure_respira_gold_backend_grants(engine: Engine, *, backend_role: str) -> 
             "Unable to limit the backend role to the serving relations of "
             "respira_gold; it may still read private stations through the "
             "internal views."
+        ) from exc
+
+
+def ensure_backend_migration_reads(engine: Engine, *, migration_role: str) -> None:
+    """Let the webapp's migration role read the two relations its gate needs.
+
+    respira-webapp's station_code cutover gate (migration 0038) reads
+    respira_gold.stations and respira_control.station_id_registry as the role
+    Django migrates with, which otherwise owns only django_admin. Grants
+    SELECT on those two and USAGE on their schemas, and fails if the outcome
+    lets the role read anything else in respira_gold, respira_control or
+    respira_private, write there, or create relations. Must run after the
+    respira_control tables exist. Skipped with a notice when the role does not
+    exist. Raises on failure, like the other grant steps.
+    """
+    _validate_role_name(migration_role, "BACKEND_MIGRATION_DB_ROLE")
+
+    sql = BACKEND_MIGRATION_READS_SQL.read_text(encoding="utf-8")
+    statements = _split_sql_statements(sql.format(migration_role=migration_role))
+
+    try:
+        execute_statements(engine, statements)
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Unable to grant the webapp migration role its reads of "
+            "respira_gold.stations and respira_control.station_id_registry, or "
+            "it can reach more than those."
         ) from exc

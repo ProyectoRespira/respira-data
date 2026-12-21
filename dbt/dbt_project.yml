@@ -41,8 +41,12 @@ models:
           # transaction. warehouse_bootstrap
           # (pipelines/sql/08_respira_gold_backend_grants.sql) revokes
           # everything else and keeps default privileges from granting more.
+          # stations is also read by the webapp's migration role, for its
+          # station_code cutover gate (grant_migration_select.sql).
           stations:
-            +post-hook: "{{ grant_backend_select() }}"
+            +post-hook:
+              - "{{ grant_backend_select() }}"
+              - "{{ grant_migration_select() }}"
           regions:
             +post-hook: "{{ grant_backend_select() }}"
           station_readings_gold:
