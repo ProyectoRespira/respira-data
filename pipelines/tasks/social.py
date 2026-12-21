@@ -40,9 +40,44 @@ _LATEST_ENFORCE_SNAPSHOT_SQL = """
               and routing.publish_from <= now()
         ),"""
 
-_HAS_ENFORCE_SNAPSHOT_SQL = """
+# DATA 07: gold is only trusted for a post once it was reconciled to a
+# snapshot (applied_at set). Until then, and while a privatisation made in the
+# Admin since that snapshot has not been reconciled, region aggregates and the
+# forecasts built from them may still carry a privatised station's data.
+_LAST_APPLIED_SNAPSHOT_SQL = """
+    select run_id
+    from respira_control.station_routing_run
+    where mode = 'enforce' and applied_at is not null
+    order by applied_at desc
+    limit 1
+"""
+
+_PENDING_RECONCILIATION_SQL = """
+    select to_regclass('ops.gold_visibility_reconciliation') is not null
+       and exists (
+           select 1
+           from ops.gold_visibility_reconciliation
+           where project_code = :project_code and applied_at is null
+       )
+"""
+
+# A station the applied snapshot publishes that the live policy no longer
+# does (private now, or published from a later date).
+_PRIVATISED_SINCE_APPLIED_SQL = """
     select exists (
-        select 1 from respira_control.station_routing_run where mode = 'enforce'
+        select 1
+        from respira_control.station_routing routing
+        join respira_control.station_routing_run routing_run
+          on routing_run.run_id = routing.run_id
+        left join respira_control.effective_station_policy live
+          on live.station_code = routing.station_code
+        where routing.run_id = :run_id
+          and routing.is_public
+          and routing.publish_from <= routing_run.created_at
+          and not (
+              coalesce(live.is_public, false)
+              and live.publish_from <= routing.publish_from
+          )
     )
 """
 
@@ -51,11 +86,26 @@ class SocialPublicationBlocked(RuntimeError):
     """Routing does not allow a post right now; nothing was published."""
 
 
-def _assert_routing_allows_posts(conn) -> None:
-    if not conn.execute(text(_HAS_ENFORCE_SNAPSHOT_SQL)).scalar():
+def _assert_routing_allows_posts(conn, project_code: str) -> None:
+    applied = conn.execute(text(_LAST_APPLIED_SNAPSHOT_SQL)).scalar()
+    if applied is None:
         raise SocialPublicationBlocked(
-            "ROUTING_MODE=enforce but no enforce routing snapshot exists yet; "
-            "social posts are blocked until project_pipeline has taken one."
+            "ROUTING_MODE=enforce but respira_gold has not been reconciled to "
+            "any routing snapshot yet; social posts are blocked until "
+            "project_pipeline applies one."
+        )
+    if conn.execute(
+        text(_PENDING_RECONCILIATION_SQL), {"project_code": project_code}
+    ).scalar():
+        raise SocialPublicationBlocked(
+            "A gold visibility reconciliation is pending (a failed run left "
+            "history to rebuild); social posts are blocked until it is applied."
+        )
+    if conn.execute(text(_PRIVATISED_SINCE_APPLIED_SQL), {"run_id": applied}).scalar():
+        raise SocialPublicationBlocked(
+            "A station published in the last reconciled snapshot has been made "
+            "private (or its publish_from moved later) since; social posts are "
+            "blocked until the next project_pipeline run reconciles gold."
         )
 
 
@@ -121,7 +171,7 @@ def extract_social_snapshot(
 
     with engine.connect() as conn:
         if enforced:
-            _assert_routing_allows_posts(conn)
+            _assert_routing_allows_posts(conn, schema)
         rows = (
             conn.execute(query, {"min_stations": int(min_stations_per_region)})
             .mappings()

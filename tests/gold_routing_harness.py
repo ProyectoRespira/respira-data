@@ -27,6 +27,11 @@ from pathlib import Path
 
 from pipelines.config.projects import get_project_config
 from pipelines.tasks import db
+from pipelines.tasks.reconciliation import (
+    ReconciliationPlan,
+    apply_gold_reconciliation,
+    prepare_gold_reconciliation,
+)
 from pipelines.tasks.routing import RoutingSnapshot, take_routing_snapshot
 from pipelines.tasks.station_registry import sync_station_inventory
 from sqlalchemy import create_engine, text
@@ -361,6 +366,98 @@ class GoldWarehouse:
         return take_routing_snapshot(
             self.engine, run_id=run_id or f"run-{uuid.uuid4().hex[:8]}", mode=mode
         )
+
+    def reconcile_and_build(self, snapshot: RoutingSnapshot) -> ReconciliationPlan:
+        """What project_pipeline does for gold in enforce mode (DATA 07)."""
+        project = get_project_config("respira_gold")
+        plan = prepare_gold_reconciliation(self.engine, project, snapshot)
+        self.build_gold(snapshot, extra_vars=plan.dbt_vars())
+        apply_gold_reconciliation(self.engine, project, snapshot, plan)
+        return plan
+
+    def add_forecast(self, code: str, *, as_of: datetime, aqi: float) -> None:
+        with self.engine.begin() as conn:
+            run_id = conn.execute(
+                text(
+                    """
+                    insert into respira_gold.inference_runs (
+                        id, flow_run_id, as_of, window_hours, min_points,
+                        model_6h_version, model_12h_version, started_at, status
+                    ) values (
+                        gen_random_uuid(), 'test', :as_of, 24, 18, 'x', 'x',
+                        now(), 'success'
+                    )
+                    returning id
+                    """
+                ),
+                {"as_of": as_of},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    """
+                    insert into respira_gold.inference_results (
+                        id, inference_run_id, station_id, forecast_6h,
+                        forecast_12h, aqi_input
+                    ) values (
+                        gen_random_uuid(), :run_id, :sid, '[]'::jsonb,
+                        jsonb_build_array(jsonb_build_object(
+                            'value', cast(:aqi as double precision),
+                            'timestamp', cast(:as_of as text))),
+                        '[]'::jsonb
+                    )
+                    """
+                ),
+                {
+                    "run_id": run_id,
+                    "sid": self.station_id(code),
+                    "aqi": aqi,
+                    "as_of": as_of,
+                },
+            )
+
+    def forecast_count(self, code: str) -> int:
+        return int(
+            self.scalar(
+                "select count(*) from respira_gold.inference_results "
+                "where station_id = :sid",
+                sid=self.station_id(code),
+            )
+        )
+
+    def region_avgs(self) -> list[float]:
+        return [
+            round(float(row["avg"]), 6)
+            for row in self.rows(
+                "select pm2_5_region_avg as avg from respira_gold.region_readings_gold "
+                "order by region_id, date_utc"
+            )
+        ]
+
+    def gold_fingerprint(self) -> dict[str, list]:
+        """Contents of every gold table reconciliation touches, for comparing."""
+        return {
+            "stations": self.rows(
+                "select id, station_code, region_id from respira_gold.stations "
+                "order by id"
+            ),
+            "readings": self.rows(
+                "select station_id, date_localtime, pm2_5, aqi_pm2_5 "
+                "from respira_gold.station_readings_gold order by 1, 2"
+            ),
+            "regions": self.rows(
+                "select region_id, date_utc, round(pm2_5_region_avg::numeric, 6) as a "
+                "from respira_gold.region_readings_gold order by 1, 2"
+            ),
+            "features": self.rows(
+                "select station_id, date_utc, "
+                "round(pm2_5_region_avg::numeric, 6) as a "
+                "from respira_gold.station_inference_features order by 1, 2"
+            ),
+            "forecasts": self.rows(
+                "select station_id, count(*) as n from respira_gold.inference_results "
+                "group by 1 order by 1"
+            ),
+        }
 
     # -- reads -----------------------------------------------------------
 

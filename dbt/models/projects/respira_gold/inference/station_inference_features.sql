@@ -7,6 +7,9 @@
   ]
 ) }}
 
+{#- Targeted rebuild windows (DATA 07, gold_rebuild.sql). -#}
+{%- set rebuild = gold_rebuild_windows() %}
+
 with station_base as (
   select
     sr.*,
@@ -19,6 +22,23 @@ with station_base as (
   where sr.date_localtime >= (
     select coalesce(max(date_utc), '1970-01-01'::timestamptz) from {{ this }}
   ) - interval '2 days'
+  {%- if rebuild.stations %}
+     or exists (
+       select 1
+       from {{ gold_rebuild_station_values(rebuild.stations) }} as w(station_id, rebuild_from)
+       where w.station_id = sr.station_id
+         and sr.date_localtime >= w.rebuild_from
+     )
+  {%- endif %}
+  {%- if rebuild.regions %}
+     -- Every station of a rebuilt region: their rows embed its aggregates.
+     or exists (
+       select 1
+       from {{ gold_rebuild_region_values(rebuild.regions) }} as w(region_id, rebuild_from, rebuild_to)
+       where w.region_id = st.region_id
+         and sr.date_localtime between w.rebuild_from and w.rebuild_to
+     )
+  {%- endif %}
   {% endif %}
 ),
 
