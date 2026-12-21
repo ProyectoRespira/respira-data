@@ -187,6 +187,11 @@ def test_warehouse_bootstrap_creates_the_views_after_the_tables(monkeypatch):
         "ensure_station_registry_seed_table",
         lambda _engine: calls.append("seed_table"),
     )
+    monkeypatch.setattr(
+        warehouse_bootstrap_flow,
+        "ensure_backend_migration_reads",
+        lambda _engine, **kw: calls.append(f"migration_reads:{kw['migration_role']}"),
+    )
 
     # Called through .fn with a plain logger so the test does not depend on a
     # Prefect run context.
@@ -202,6 +207,8 @@ def test_warehouse_bootstrap_creates_the_views_after_the_tables(monkeypatch):
         assert calls.index("ensure_respira_control") < calls.index(views)
         assert calls.index("ensure_respira_control") < calls.index("seed_table")
     assert "seed_table" in calls
+    # The migrator's grant on station_id_registry needs respira_control.
+    assert calls.index("seed_table") < calls.index("migration_reads:django_migrator")
     assert calls[-1] == "dispose"
 
 

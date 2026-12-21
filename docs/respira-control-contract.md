@@ -202,6 +202,7 @@ until that row exists; see `docs/station-id-registry.md`.
 | pipeline | the dbt/Prefect user | owns `respira_control` and `respira_private` and everything in them |
 | backend default | `BACKEND_DB_ROLE` (`backenduser`) | `USAGE` on `respira_control`; `SELECT` on registry, catalog, `effective_station_policy`, routing run and routing; `SELECT, INSERT, UPDATE, DELETE` on both policy tables; `SELECT, INSERT` on the audit plus `USAGE` on its identity sequence. Nothing on `respira_private`, no `CREATE` anywhere, nothing on `station_id_seq`. |
 | backend private | `BACKEND_PRIVATE_DB_ROLE` (`backend_private_reader`) | `USAGE` on `respira_private` and `SELECT` on every relation in it, existing and future (default privileges). Nothing on `respira_control`. |
+| webapp migrator | `BACKEND_MIGRATION_DB_ROLE` (`django_migrator`) | `USAGE` on `respira_control` and `respira_gold`; `SELECT` on `station_id_registry` and `respira_gold.stations` only, for the webapp's station_code cutover gate (migration 0038). No write, no `CREATE`, nothing on `respira_private`. Applied by `09_backend_migration_reads.sql`, which fails the bootstrap if the role can reach more; `stations` is re-granted by its dbt post-hook. |
 
 How the bootstrap applies them:
 
