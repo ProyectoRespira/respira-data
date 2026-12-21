@@ -87,7 +87,7 @@ identifiers and must be different roles. See docs/respira-control-contract.md.
 | DBT_TIMEOUT_CANONICAL_CORE_S | No | 0 | pipelines/config/settings.py | Timeout seconds for canonical core run; 0 disables timeout. |
 | DBT_TIMEOUT_CANONICAL_BATCH_INGEST_S | No | 3600 | pipelines/config/settings.py | Timeout for batched ingest run. |
 | DBT_TIMEOUT_CANONICAL_SILVER_S | No | 1800 | pipelines/config/settings.py | Timeout for canonical silver run. |
-| DBT_TIMEOUT_PROJECT_S | No | 1200 | pipelines/config/settings.py | Timeout for project run. |
+| DBT_TIMEOUT_PROJECT_S | No | 1200 | pipelines/config/settings.py | Timeout for project run. In Demo, the repository variable `DEMO_DBT_TIMEOUT_PROJECT_S` overrides the value from `ENV_FILE_DEMO` at deploy time. |
 | DBT_TIMEOUT_TESTS_S | No | 1200 | pipelines/config/settings.py | Timeout for dbt tests. |
 
 ## Station Publication Routing
