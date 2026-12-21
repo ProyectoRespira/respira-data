@@ -1,6 +1,6 @@
-{% macro project_serving_int_station_hourly_aqi(project_code) -%}
+{% macro project_serving_int_station_hourly_aqi(project_code, since=none) -%}
 with base as (
-  select * from {{ project_ref(project_code, 'int_station_hourly_calibrated') }}
+  select * from {{ project_serving_upstream(project_code, 'int_station_hourly_calibrated', since) }}
 ),
 
 rolling as (
