@@ -239,7 +239,18 @@ def test_aggregates_are_not_checked_in_report_mode(wh):
 # ---------------------------------------------------------------------------
 
 
+def _seed_registry(wh, next_station_id: int) -> None:
+    # What station_registry_initial_load records: ids below next_station_id
+    # may predate the registry in gold history.
+    wh.execute(
+        "insert into respira_control.station_id_registry_seed "
+        "(pairs_loaded, next_station_id) values (4, :next)",
+        {"next": next_station_id},
+    )
+
+
 def test_gold_id_that_disagrees_with_the_registry_fails(wh):
+    _seed_registry(wh, 50)
     _clean_gold(wh)
     assert _run(wh, IDS_TEST)[1] == []
 
@@ -255,3 +266,30 @@ def test_gold_id_that_disagrees_with_the_registry_fails(wh):
         ("stations", wh.station_id("PUB_B") + 1000),
         ("station_readings_gold", 99999),
     }
+
+
+def test_history_from_before_the_registry_is_not_an_id_error(wh):
+    # Old row_number() ids of stations that left before the registry was
+    # seeded; the initial load moved the sequence past them.
+    _seed_registry(wh, 50)
+    _clean_gold(wh)
+    wh.execute(
+        f"insert into {GOLD}.station_readings_gold values (30, :at, 1.0)",
+        {"at": HOUR},
+    )
+    assert _run(wh, IDS_TEST)[1] == []
+    # It is still not a published station: enforce must not publish it.
+    run_id = wh.snapshot("enforce")
+    _, rows = _run(wh, STATIONS_TEST, run_id=run_id)
+    assert {(r["relation"], r["station_id"]) for r in rows} == {
+        ("station_readings_gold", 30)
+    }
+
+
+def test_without_a_seed_only_stations_ids_are_checked(wh):
+    _clean_gold(wh)
+    wh.execute(
+        f"insert into {GOLD}.station_readings_gold values (99999, :at, 1.0)",
+        {"at": HOUR},
+    )
+    assert _run(wh, IDS_TEST)[1] == []
