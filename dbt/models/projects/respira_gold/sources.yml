@@ -67,3 +67,14 @@ sources:
           - name: station_id
             description: "The id exposed as stations.id. Never changes for a code."
             tests: [not_null, unique]
+      - name: station_routing_run
+        description: >
+          One row per routing snapshot, taken by pipelines/tasks/routing.py
+          before the project's models run. int_published_stations reads its
+          created_at as the publication cut-off of the run.
+      - name: station_routing
+        description: >
+          Per-station publication decision of a routing snapshot (append-only).
+          With ROUTING_MODE=enforce, respira_gold publishes only the stations
+          that are public here for the run's routing_run_id, and only their
+          data from publish_from on (int_published_stations).

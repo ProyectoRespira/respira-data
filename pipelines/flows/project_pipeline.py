@@ -250,8 +250,14 @@ def project_pipeline(project_code: str, as_of: datetime | None = None) -> None:
         dbt_vars: dict[str, object] | None = None
         if any(current.dbt_station_inventory_selector for current in projects):
             routing = snapshot_station_routing(
-                engine, flow_run_id=ctx.get("flow_run_id"), mode=routing_mode
+                engine,
+                flow_run_id=ctx.get("flow_run_id"),
+                mode=routing_mode,
+                min_public_stations=settings.ROUTING_ENFORCE_MIN_PUBLIC_STATIONS,
             )
+            # Enforce adds routing_mode=enforce: respira_gold then publishes
+            # only the snapshot's public stations, from their publish_from on.
+            # respira_private ignores both vars and keeps every station.
             dbt_vars = routing.dbt_vars()
 
         # Every project is built before any inference, and one project's

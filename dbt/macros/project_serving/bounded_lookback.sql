@@ -78,7 +78,12 @@
   {%- elif model_name == 'int_station_hourly_wide' -%}
     {%- set sql = project_serving_int_station_hourly_wide(project_code, since=since) -%}
   {%- elif model_name == 'int_measurements_hourly' -%}
-    {%- set sql = project_serving_int_measurements_hourly(project_code, since=since) -%}
+    {#- As models/projects/respira_gold/gold/int_measurements_hourly.sql. -#}
+    {%- set sql = project_serving_int_measurements_hourly(
+      project_code,
+      published_only=(project_code == 'respira_gold' and gold_routing_enforced()),
+      since=since
+    ) -%}
   {%- else -%}
     {{- exceptions.raise_compiler_error("project_serving_upstream: no bounded form of " ~ model_name) -}}
   {%- endif -%}

@@ -9,8 +9,15 @@
   days) and read the hourly chain from `since`, 48 hours earlier, so the 6h
   and 24h windows below see the same rows a full build would. See
   bounded_lookback.sql.
+
+  published_only (respira_gold with ROUTING_MODE=enforce): only stations in
+  int_published_stations, and only hours from their publish_from on. The
+  hourly chain upstream already drops what was measured before publish_from;
+  this is the same rule applied where the rows are written. Rows already in the
+  incremental table are not deleted here: that is the reconciliation step's
+  job (DATA 07).
 -#}
-{% macro project_serving_station_readings_gold(project_code, only_active_stations=true) -%}
+{% macro project_serving_station_readings_gold(project_code, only_active_stations=true, published_only=false) -%}
 {%- set window = project_serving_incremental_window() if is_incremental() else none -%}
 {%- if not execute -%}
   {#- Render the bounded chain at parse time too, so dbt records its refs. -#}
@@ -44,6 +51,11 @@ base as (
     on active_stations.core_station_id = a.station_id
   join {{ ref('int_station_id_map') }} m
     on m.core_station_id = a.station_id
+  {%- if published_only %}
+  join {{ ref('int_published_stations') }} published
+    on published.core_station_id = a.station_id
+   and a.date_localtime >= published.publish_from
+  {%- endif %}
 
   {% if window %}
   where a.date_localtime >= {{ window.since }}

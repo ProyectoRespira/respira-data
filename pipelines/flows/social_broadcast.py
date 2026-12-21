@@ -4,6 +4,7 @@ from pipelines.compat import flow, get_flow_context, get_run_logger
 from pipelines.config.settings import get_settings
 from pipelines.tasks.db import get_engine
 from pipelines.tasks.notifications import notify_flow_failure
+from pipelines.tasks.routing import validate_routing_mode
 from pipelines.tasks.social import (
     build_regional_average_message,
     build_x_message,
@@ -36,6 +37,7 @@ def social_broadcast(
             project_code=project_code,
             max_age_hours=settings.SOCIAL_DATA_MAX_AGE_HOURS,
             min_stations_per_region=settings.SOCIAL_MIN_STATIONS_PER_REGION,
+            routing_mode=validate_routing_mode(settings.ROUTING_MODE),
         )
         regions = payload.get("regions", [])
         if not regions:

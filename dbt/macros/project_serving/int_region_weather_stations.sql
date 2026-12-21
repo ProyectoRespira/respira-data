@@ -1,4 +1,9 @@
-{% macro project_serving_int_region_weather_stations(project_code) -%}
+{#-
+  published_only (respira_gold with ROUTING_MODE=enforce): a region's anchor
+  is the centroid of its published stations only, so where a private station
+  stands never decides which weather feed a public region uses.
+-#}
+{% macro project_serving_int_region_weather_stations(project_code, published_only=false) -%}
 with regions as (
   select
     region_code,
@@ -27,6 +32,10 @@ air_quality_station_centroids as (
   from {{ project_ref(project_code, 'int_station_regions') }} station_map
   join {{ project_ref(project_code, 'int_air_quality_stations') }} stations
     on stations.code = station_map.station_code
+  {%- if published_only %}
+  join {{ ref('int_published_stations') }} published
+    on published.core_station_id = stations.id
+  {%- endif %}
   where stations.latitude is not null
     and stations.longitude is not null
   group by 1

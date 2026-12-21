@@ -70,6 +70,7 @@ def _make_settings() -> SimpleNamespace:
         DBT_TARGET="prod",
         SLACK_WEBHOOK_URL="https://example.test/slack",
         ROUTING_MODE="report",
+        ROUTING_ENFORCE_MIN_PUBLIC_STATIONS=1,
     )
 
 
@@ -398,7 +399,7 @@ def test_project_pipeline_snapshots_routing_before_the_project_run(
     # sync and before the project's models run.
     assert execution_order == ["deps", "inventory", "routing", "run"]
     mock_routing_snapshot.assert_called_once_with(
-        engine, flow_run_id="flow-run-1", mode="report"
+        engine, flow_run_id="flow-run-1", mode="report", min_public_stations=1
     )
     mock_dbt_run_selector.assert_called_once_with(
         settings, selector="project_respira_gold", vars_payload=ROUTING_VARS
@@ -468,7 +469,7 @@ def test_project_pipeline_runs_no_project_when_routing_snapshot_fails(
     engine.dispose.assert_called_once_with()
 
 
-@pytest.mark.parametrize("mode", ["enforce", "Report", "shadow"])
+@pytest.mark.parametrize("mode", ["Enforce", "Report", "shadow"])
 @patch("pipelines.flows.project_pipeline.notify_flow_failure")
 @patch("pipelines.flows.project_pipeline.dbt_run_selector")
 @patch("pipelines.flows.project_pipeline.dbt_deps")
@@ -664,6 +665,40 @@ def test_project_pipeline_runs_respira_private_after_gold_in_the_same_run(
     ]
     patches["notify_flow_failure"].assert_not_called()
     engine.dispose.assert_called_once_with()
+
+
+def test_project_pipeline_in_enforce_mode_tells_dbt_to_route(mock_routing_snapshot):
+    order: list[str] = []
+    audited: list[str] = []
+    patches = _registered_projects_pipeline_patches(order, audited)
+    settings = _make_settings()
+    settings.ROUTING_MODE = "enforce"
+    patches["get_settings"] = MagicMock(return_value=settings)
+    mock_routing_snapshot.return_value = RoutingSnapshot(
+        run_id="flow-run-1",
+        mode="enforce",
+        public_count=3,
+        private_count=2,
+        default_private_count=1,
+    )
+    enforce_vars = {"routing_run_id": "flow-run-1", "routing_mode": "enforce"}
+
+    def _run(_settings, selector, vars_payload=None):
+        order.append(f"run:{selector}:{vars_payload}")
+        return _make_result("success", f"dbt run {selector}")
+
+    with patch.multiple(
+        pipeline_module,
+        get_engine=MagicMock(return_value=MagicMock()),
+        dbt_run_selector=MagicMock(side_effect=_run),
+        **patches,
+    ):
+        _call_flow(pipeline_module.project_pipeline, project_code="respira_gold")
+
+    assert mock_routing_snapshot.call_args.kwargs["mode"] == "enforce"
+    assert mock_routing_snapshot.call_args.kwargs["min_public_stations"] == 1
+    assert f"run:project_respira_gold:{enforce_vars}" in order
+    assert f"test:project_respira_gold_tests:{enforce_vars}" in order
 
 
 def test_project_pipeline_skips_respira_private_when_gold_run_fails(
