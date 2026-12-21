@@ -1,4 +1,9 @@
-{% macro project_serving_regions(project_code) -%}
+{#-
+  published_only (respira_gold with ROUTING_MODE=enforce): has_pattern_data
+  only counts published stations, so a private reference station does not
+  show through the public regions table.
+-#}
+{% macro project_serving_regions(project_code, published_only=false) -%}
 with regions as (
   select * from {{ project_ref(project_code, 'int_regions') }}
 ),
@@ -18,6 +23,10 @@ station_flags as (
   from station_map m
   join {{ project_ref(project_code, 'int_air_quality_stations') }} s
     on s.code = m.station_code
+  {%- if published_only %}
+  join {{ ref('int_published_stations') }} published
+    on published.core_station_id = s.id
+  {%- endif %}
   group by 1
 ),
 

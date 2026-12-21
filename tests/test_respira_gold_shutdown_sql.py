@@ -17,7 +17,9 @@ def test_station_readings_gold_filters_inactive_air_quality_stations():
     )
     sql = _read_model("dbt/macros/project_serving/station_readings_gold.sql")
 
-    assert "project_serving_station_readings_gold('respira_gold')" in model
+    # Gold keeps the default only_active_stations=true; it only adds routing.
+    assert "project_serving_station_readings_gold('respira_gold'," in model
+    assert "only_active_stations" not in model
     assert "project_ref(project_code, 'int_air_quality_stations')" in sql
     assert "where status = 'active'" in sql
     assert "join active_air_quality_stations active_stations" in sql

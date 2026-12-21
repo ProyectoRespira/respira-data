@@ -20,19 +20,66 @@ def _safe_project_table(project_code: str) -> str:
     return normalized
 
 
+# ROUTING_MODE=enforce (DATA 06): a post may only use stations that the most
+# recent enforce routing snapshot publishes. The join to gold's stations
+# already narrows the forecasts to the stations of the last successful gold
+# build; this also holds when that build failed and gold still lists a station
+# that has since been made private. Only ids leave the database here.
+_LATEST_ENFORCE_SNAPSHOT_SQL = """
+        latest_routing as (
+            select run_id
+            from respira_control.station_routing_run
+            where mode = 'enforce'
+            order by created_at desc
+            limit 1
+        ), published_station as (
+            select routing.station_id
+            from respira_control.station_routing routing
+            join latest_routing on latest_routing.run_id = routing.run_id
+            where routing.is_public
+              and routing.publish_from <= now()
+        ),"""
+
+_HAS_ENFORCE_SNAPSHOT_SQL = """
+    select exists (
+        select 1 from respira_control.station_routing_run where mode = 'enforce'
+    )
+"""
+
+
+class SocialPublicationBlocked(RuntimeError):
+    """Routing does not allow a post right now; nothing was published."""
+
+
+def _assert_routing_allows_posts(conn) -> None:
+    if not conn.execute(text(_HAS_ENFORCE_SNAPSHOT_SQL)).scalar():
+        raise SocialPublicationBlocked(
+            "ROUTING_MODE=enforce but no enforce routing snapshot exists yet; "
+            "social posts are blocked until project_pipeline has taken one."
+        )
+
+
 @task(name="extract_social_snapshot", cache_policy=NO_CACHE)
 def extract_social_snapshot(
     engine,
     project_code: str,
     max_age_hours: int = 6,
     min_stations_per_region: int = 1,
+    routing_mode: str = "report",
 ) -> dict[str, Any]:
     logger = get_run_logger()
     schema = _safe_project_table(project_code)
+    enforced = routing_mode == "enforce"
+    routing_ctes = _LATEST_ENFORCE_SNAPSHOT_SQL if enforced else ""
+    routing_join = (
+        "\n            join published_station ps on ps.station_id = s.id"
+        if enforced
+        else ""
+    )
 
     query = text(
         f"""
-        with latest_success_run as (
+        with{routing_ctes} latest_success_run as (
             select id, as_of
             from {schema}.inference_runs
             where status = 'success'
@@ -52,7 +99,7 @@ def extract_social_snapshot(
                 ) as aqi_value
             from {schema}.inference_results ir
             join latest_success_run lsr on lsr.id = ir.inference_run_id
-            join {schema}.stations s on s.id = ir.station_id
+            join {schema}.stations s on s.id = ir.station_id{routing_join}
             join {schema}.regions r on r.id = s.region_id
         )
         select
@@ -73,6 +120,8 @@ def extract_social_snapshot(
     )
 
     with engine.connect() as conn:
+        if enforced:
+            _assert_routing_allows_posts(conn)
         rows = (
             conn.execute(query, {"min_stations": int(min_stations_per_region)})
             .mappings()

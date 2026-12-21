@@ -35,6 +35,7 @@ from pipelines.tasks.measurement_runtime import (
     release_measurement_publish_lock,
 )
 from pipelines.tasks.notifications import notify_flow_failure
+from pipelines.tasks.routing import enforce_snapshot_for_build
 from pipelines.tasks.station_registry import sync_station_inventory
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -424,6 +425,11 @@ def canonical_measurement_backfill(
             # Incremental project tables (station_readings_gold in gold and
             # private) only reprocess their last 2 days, so backfilled history
             # older than that needs a manual full refresh; see pipelines/README.md.
+            #
+            # ROUTING_MODE=enforce: gold must route from a snapshot, taken after
+            # the inventory sync; report mode leaves routing_vars None and
+            # calls dbt as before.
+            routing_vars: dict[str, object] | None = None
             for project in list_project_configs():
                 # Same order as project_pipeline: a station first seen in the
                 # backfill must have its registry id before the project's
@@ -441,8 +447,13 @@ def canonical_measurement_backfill(
                         engine, schema_name=project.schema_name
                     )
                     logger.info(inventory.log_line())
+                    if routing_vars is None:
+                        routing = enforce_snapshot_for_build(
+                            engine, settings, flow_run_id=ctx.get("flow_run_id")
+                        )
+                        routing_vars = routing.dbt_vars() if routing else None
                 project_result = dbt_run_selector(
-                    settings, selector=project.dbt_selector
+                    settings, selector=project.dbt_selector, vars_payload=routing_vars
                 )
                 _persist_result(engine, project_result, ctx)
                 raise_if_failed(

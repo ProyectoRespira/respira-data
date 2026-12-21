@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shlex
 import subprocess
 
@@ -7,6 +8,7 @@ from pipelines.compat import flow, get_run_logger
 from pipelines.config.projects import list_project_configs
 from pipelines.config.settings import get_settings
 from pipelines.tasks.db import get_engine
+from pipelines.tasks.routing import enforce_snapshot_for_build
 from pipelines.tasks.station_registry import sync_station_inventory
 
 
@@ -42,6 +44,9 @@ def dbt_build() -> None:
 
     engine = get_engine(settings)
     try:
+        # ROUTING_MODE=enforce: gold routes from a snapshot taken after the
+        # inventory sync (report mode: no snapshot, dbt called as before).
+        routing_args: list[str] = []
         # Upstream before downstream: respira_private reads gold's
         # int_station_id_map, so it is built after gold.
         for project in list_project_configs():
@@ -62,8 +67,16 @@ def dbt_build() -> None:
                     engine, schema_name=project.schema_name
                 )
                 logger.info(inventory.log_line())
+                if not routing_args:
+                    routing = enforce_snapshot_for_build(
+                        engine, settings, flow_run_id=None
+                    )
+                    if routing is not None:
+                        routing_args = ["--vars", json.dumps(routing.dbt_vars())]
             _run_dbt(
-                ["dbt", "run", "--selector", project.dbt_selector], settings, logger
+                ["dbt", "run", "--selector", project.dbt_selector, *routing_args],
+                settings,
+                logger,
             )
     finally:
         engine.dispose()

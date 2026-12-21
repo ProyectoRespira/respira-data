@@ -1,6 +1,6 @@
-{% macro project_serving_int_station_hourly_calibrated(project_code) -%}
+{% macro project_serving_int_station_hourly_calibrated(project_code, since=none) -%}
 with base as (
-  select * from {{ project_ref(project_code, 'int_station_hourly_filled') }}
+  select * from {{ project_serving_upstream(project_code, 'int_station_hourly_filled', since) }}
 ),
 
 factors as (
