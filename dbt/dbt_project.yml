@@ -41,7 +41,7 @@ models:
       respira_private:
         +schema: respira_private
         # Its intermediate views stay out of respira_private, so the private
-        # backend role can read only the three contract tables. The
+        # backend role can read only the serving tables. The
         # intermediate schema has no backend grants.
         intermediate:
           +schema: intermediate

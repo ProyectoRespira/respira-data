@@ -91,7 +91,8 @@ PROJECTS: dict[str, ProjectConfig] = {
     ),
     # Institutional serving: regions, stations and station_readings_gold for
     # every air-quality station, public and private, under the same ids as
-    # gold. No inference, forecasts or regional aggregates. No station
+    # gold, plus station_environment_readings (CO2, VOC, NOx, temperature,
+    # humidity), which is never published. No inference, forecasts or regional aggregates. No station
     # inventory selector either: gold's sync already registers every
     # air-quality station, so running it again would only repeat that work.
     "respira_private": ProjectConfig(
