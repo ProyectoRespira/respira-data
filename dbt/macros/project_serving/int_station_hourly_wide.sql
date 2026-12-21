@@ -1,4 +1,4 @@
-{% macro project_serving_int_station_hourly_wide(project_code) -%}
+{% macro project_serving_int_station_hourly_wide(project_code, since=none) -%}
 select
   station_id,
   station_code,
@@ -11,6 +11,6 @@ select
   avg(case when variable_code = 'pres' then value_hourly end) as pressure,
   avg(case when variable_code = 'wspd' then value_hourly end) as wind_speed,
   avg(case when variable_code = 'wdir' then value_hourly end) as wind_dir
-from {{ project_ref(project_code, 'int_measurements_hourly') }}
+from {{ project_serving_upstream(project_code, 'int_measurements_hourly', since) }}
 group by 1,2,3
 {%- endmacro %}

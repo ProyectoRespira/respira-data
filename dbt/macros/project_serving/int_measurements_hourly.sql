@@ -1,4 +1,4 @@
-{% macro project_serving_int_measurements_hourly(project_code) -%}
+{% macro project_serving_int_measurements_hourly(project_code, since=none) -%}
 with base as (
   select
     m.timestamp,
@@ -8,7 +8,7 @@ with base as (
     st.code as station_code,
     dv.code as variable_code,
     ds.name as data_source_name
-  from {{ ref('fct_measurements_silver') }} m
+  from {{ project_serving_measurements_since(since) }} m
   join {{ project_ref(project_code, 'int_project_streams') }} project_streams
     on project_streams.id = m.stream_id
   join {{ ref('dim_stations') }} st

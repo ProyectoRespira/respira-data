@@ -1,6 +1,7 @@
-{% macro project_serving_int_station_hourly_filled(project_code) -%}
+{#- since: see bounded_lookback.sql. -#}
+{% macro project_serving_int_station_hourly_filled(project_code, since=none) -%}
 with observed as (
-  select * from {{ project_ref(project_code, 'int_station_hourly_wide') }}
+  select * from {{ project_serving_upstream(project_code, 'int_station_hourly_wide', since) }}
 ),
 
 station_bounds as (
@@ -20,10 +21,29 @@ hourly_spine as (
     gs.date_localtime
   from station_bounds b
   cross join lateral generate_series(
+    {%- if since is none %}
     b.min_date_localtime,
+    {%- else %}
+    greatest(b.min_date_localtime, {{ since }}),
+    {%- endif %}
     b.max_date_localtime,
     interval '1 hour'
   ) as gs(date_localtime)
+  {%- if since is not none %}
+
+  union all
+
+  -- Bounded run: the hours before `since` left in `observed` are each
+  -- stream's last hour before it, the values carried into the window.
+  select
+    b.station_id,
+    b.station_code,
+    o.date_localtime
+  from station_bounds b
+  join observed o
+    on o.station_id = b.station_id
+  where o.date_localtime < {{ since }}
+  {%- endif %}
 ),
 
 joined as (

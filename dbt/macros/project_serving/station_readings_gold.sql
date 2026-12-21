@@ -4,8 +4,18 @@
   respira_private passes false: a publication hold must not erase institutional
   history, and with the incremental lookback an hour skipped while a station is
   held would never be filled in afterwards.
+
+  Incremental runs write the hours from `start` (newest stored hour minus two
+  days) and read the hourly chain from `since`, 48 hours earlier, so the 6h
+  and 24h windows below see the same rows a full build would. See
+  bounded_lookback.sql.
 -#}
 {% macro project_serving_station_readings_gold(project_code, only_active_stations=true) -%}
+{%- set window = project_serving_incremental_window() if is_incremental() else none -%}
+{%- if not execute -%}
+  {#- Render the bounded chain at parse time too, so dbt records its refs. -#}
+  {%- do project_serving_upstream(project_code, 'int_station_hourly_aqi', "null::timestamptz") -%}
+{%- endif -%}
 with active_air_quality_stations as (
   select id as core_station_id
   from {{ project_ref(project_code, 'int_air_quality_stations') }}
@@ -29,16 +39,14 @@ base as (
     a.aqi_pm2_5,
     a.aqi_pm10,
     a.aqi_level
-  from {{ project_ref(project_code, 'int_station_hourly_aqi') }} a
+  from {{ project_serving_upstream(project_code, 'int_station_hourly_aqi', window.since if window else none) }} a
   join active_air_quality_stations active_stations
     on active_stations.core_station_id = a.station_id
   join {{ ref('int_station_id_map') }} m
     on m.core_station_id = a.station_id
 
-  {% if is_incremental() %}
-  where a.date_localtime >= (
-    select coalesce(max(date_localtime), '1970-01-01'::timestamptz) from {{ this }}
-  ) - interval '2 days'
+  {% if window %}
+  where a.date_localtime >= {{ window.since }}
   {% endif %}
 ),
 
@@ -97,4 +105,7 @@ select
   coalesce(aqi_pm2_5_skew_24h, 0.0) as aqi_pm2_5_skew_24h,
   aqi_pm2_5_std_24h
 from stats
+{%- if window %}
+where date_localtime >= {{ window.start }}
+{%- endif %}
 {%- endmacro %}
