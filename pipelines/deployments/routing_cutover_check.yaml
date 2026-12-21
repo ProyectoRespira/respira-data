@@ -1,0 +1,14 @@
+name: routing-cutover-check
+entrypoint: pipelines/flows/routing_cutover_check.py:routing_cutover_check
+work_pool:
+  name: canonical
+# Read-only gate of the routing cutover (DATA 09). Fails when enforcing the
+# latest routing snapshot would remove data from respira_gold, or when
+# respira_private does not cover every gold station.
+parameters: {}
+concurrency_limit:
+  limit: 1
+  collision_strategy: ENQUEUE
+tags:
+  - ops
+  - rollout

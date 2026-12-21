@@ -38,9 +38,9 @@ them, and its database role has no `CREATE` on either schema.
 |---|---|---|
 | `station_id_registry` | pipeline | pipeline, backend |
 | `station_catalog` | pipeline | pipeline, backend (Admin) |
-| `source_publication_policy` | backend (Admin) | pipeline, backend |
+| `source_publication_policy` | backend (Admin); once, the rollout's initial load | pipeline, backend |
 | `station_publication_policy` | backend (Admin) | pipeline, backend |
-| `station_publication_policy_audit` | backend (Admin), append-only | backend |
+| `station_publication_policy_audit` | backend (Admin); once, the rollout's initial load; append-only | backend |
 | `effective_station_policy` (view, DATA 03) | — | pipeline, backend |
 | `station_id_registry_seed` (DATA 02) | pipeline (initial load), one row | pipeline |
 | `station_routing_run` | pipeline; `applied_at` set once | pipeline, backend |
@@ -405,9 +405,17 @@ any write fails on privileges. Reflect them as unmanaged models with:
 
 - The relations inside `respira_private` (dbt, DATA 05). The bootstrap only
   creates the empty schema and its grants.
-- Source policies for the rollout (DATA 09): public `fiuna_airbyte`,
-  `airelibre_airbyte`, `mades_open_airbyte`; everything else private by
-  absence of a row.
+- Source policies for the rollout (DATA 09): public `airelibre_airbyte`,
+  `fiuna_airbyte`, `mades_open_airbyte` and `respira_airbyte` from an early
+  `publish_from`; everything else private by absence of a row. They are
+  written once per environment by the manual `source_policy_initial_load`
+  flow (`pipelines/tasks/source_policy_load.py`), the only writer of the
+  policy tables besides the Admin. It writes each policy and its audit row in
+  one transaction exactly as the Admin's `apply_policy_changes` does
+  (`scope = 'source'`, previous and new values, reason, actor email, no
+  explicit `id`, nothing written for an unchanged policy), and refuses to
+  change a policy that already differs unless forced. See
+  `docs/routing-cutover-runbook.md`.
 - `setval` of `station_id_seq` past the ids the API already exposes, and the
   `station_id_registry_seed` row: both written by the one-off
   `station_registry_initial_load` flow (DATA 02), not by the bootstrap.
