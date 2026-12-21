@@ -266,11 +266,23 @@ jobs:
           KEY_PATH: ${{ steps.setup_ssh.outputs.key_path }}
           ENV_FILE: ${{ steps.write_env.outputs.env_file }}
           IMAGE_TAG: ${{ needs.prepare-demo.outputs.image_tag }}
+          DEMO_DBT_TIMEOUT_PROJECT_S: ${{ vars.DEMO_DBT_TIMEOUT_PROJECT_S }}
         run: |
           set -euo pipefail
 
           sed -i '/^APP_IMAGE_TAG=/d; /^WORKER_IMAGE_TAG=/d' "$ENV_FILE"
           printf '\nAPP_IMAGE_TAG=%s\nWORKER_IMAGE_TAG=%s\n' "$IMAGE_TAG" "$IMAGE_TAG" >> "$ENV_FILE"
+
+          # Non-secret override kept outside ENV_FILE_DEMO so it can change
+          # without re-uploading the secret. Empty means the env file decides.
+          if [ -n "${DEMO_DBT_TIMEOUT_PROJECT_S:-}" ]; then
+            if ! [[ "$DEMO_DBT_TIMEOUT_PROJECT_S" =~ ^[0-9]+$ ]]; then
+              echo "::error::DEMO_DBT_TIMEOUT_PROJECT_S must be a whole number of seconds"
+              exit 1
+            fi
+            sed -i '/^DBT_TIMEOUT_PROJECT_S=/d' "$ENV_FILE"
+            printf 'DBT_TIMEOUT_PROJECT_S=%s\n' "$DEMO_DBT_TIMEOUT_PROJECT_S" >> "$ENV_FILE"
+          fi
 
           echo "::group::Copy compose files to remote"
           scp -i "$KEY_PATH" -P "$DEPLOY_PORT" \

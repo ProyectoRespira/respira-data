@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from pydantic import PositiveInt
+from pydantic import NonNegativeInt, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,11 +27,18 @@ class RuntimeSettings(BaseSettings):
     BACKEND_PRIVATE_DB_ROLE: str = "backend_private_reader"
 
     # How project runs act on the per-run station routing snapshot. "report"
-    # writes and reports it without changing outputs; "enforce" is rejected
-    # until DATA 06. Validated by project_pipeline only
+    # writes and reports it without changing outputs; "enforce" makes
+    # respira_gold publish only the snapshot's public stations, from their
+    # publish_from on (DATA 06). Validated by the flows that build projects
     # (pipelines.tasks.routing.validate_routing_mode), so a typo here does not
-    # break the flows that never read it.
+    # break the flows that never read it. dbt reads the same environment
+    # variable when a caller does not pass the mode, so a gold build started
+    # outside project_pipeline cannot skip enforcement.
     ROUTING_MODE: str = "report"
+    # Enforce refuses a snapshot with fewer public stations than this, so an
+    # environment without publication policies (every station private by
+    # default) cannot empty public gold by accident. 0 disables the check.
+    ROUTING_ENFORCE_MIN_PUBLIC_STATIONS: NonNegativeInt = 1
 
     DBT_PROJECT_DIR: str = str(REPO_ROOT / "dbt")
     DBT_PROFILES_DIR: str = str(REPO_ROOT / "dbt")

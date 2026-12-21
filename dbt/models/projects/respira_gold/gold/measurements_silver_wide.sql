@@ -24,6 +24,15 @@ with base as (
     on ds.id = project_streams.data_source_id
   join {{ ref('dim_organizations') }} organizations
     on organizations.id = ds.organization_id
+  {%- if gold_routing_enforced() %}
+  -- ROUTING_MODE=enforce: like int_measurements_hourly, air-quality stations
+  -- only when published and only from publish_from on; weather stations
+  -- (Meteostat) are not routed.
+  left join {{ ref('int_published_stations') }} published
+    on published.core_station_id = st.id
+  where coalesce(st.properties->>'source', '') = 'Meteostat'
+     or m.timestamp >= published.publish_from
+  {%- endif %}
 ),
 
 project as (

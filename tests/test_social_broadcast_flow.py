@@ -41,6 +41,7 @@ def _import_social_broadcast_module():
         SOCIAL_DRY_RUN=True,
         SOCIAL_DATA_MAX_AGE_HOURS=6,
         SOCIAL_MIN_STATIONS_PER_REGION=1,
+        ROUTING_MODE="report",
     )
     engine = MagicMock()
 

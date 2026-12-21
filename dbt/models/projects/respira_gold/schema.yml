@@ -44,6 +44,20 @@ models:
       - name: station_code
         tests: [not_null, unique]
 
+  - name: int_published_stations
+    description: >
+      Stations respira_gold may publish in this run: public in the run's
+      routing snapshot (var routing_run_id) with publish_from not later than
+      the snapshot time. With ROUTING_MODE=enforce the gold models read their
+      stations from here; in report mode nothing reads it.
+    columns:
+      - name: core_station_id
+        tests: [not_null, unique]
+      - name: project_station_id
+        tests: [not_null, unique]
+      - name: publish_from
+        tests: [not_null]
+
   - name: int_station_catalog
     description: >
       Air-quality station inventory copied into respira_control.station_catalog

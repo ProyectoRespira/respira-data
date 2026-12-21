@@ -8,9 +8,13 @@ an Admin change made while a run is in flight therefore lands in the next
 snapshot instead of splitting one run between two decisions.
 
 ``ROUTING_MODE=report`` writes and reports the snapshot without changing any
-project output. ``enforce`` is rejected until the models that act on it exist
-(DATA 06): recording it earlier would claim on station_routing_run that gold
-was reconciled when it was not.
+project output. ``enforce`` (DATA 06) also passes ``routing_mode=enforce`` to
+dbt, and respira_gold then publishes only the stations that are public in the
+snapshot, and only their data from publish_from on (see
+dbt/macros/project_serving/gold_routing.sql). Enforce is an explicit opt-in:
+with no policies loaded every station is private by default, so an enforce run
+would empty public gold. ``ROUTING_ENFORCE_MIN_PUBLIC_STATIONS`` (default 1)
+rejects such a snapshot before any model runs.
 
 Anything that makes the decision untrustworthy fails the flow before the
 project's main models run: control unreadable, duplicate codes or ids, invalid
@@ -55,11 +59,10 @@ else:
     NO_CACHE = _PREFECT_NO_CACHE
 
 ROUTING_MODES = ("report", "enforce")
-# Modes project_pipeline accepts today. "enforce" joins once DATA 06 makes the
-# gold models act on the snapshot.
-SUPPORTED_ROUTING_MODES = ("report",)
 DECISION_SOURCES = frozenset({"station", "source", "default"})
 ROUTING_RUN_ID_VAR = "routing_run_id"
+# Only sent in enforce mode, so report runs call dbt exactly as before DATA 06.
+ROUTING_MODE_VAR = "routing_mode"
 ARTIFACT_KEY = "station-routing-snapshot"
 # Prefect falls back to this id outside a flow run (scripts, local runs). It is
 # not unique, and run_id is the snapshot's primary key.
@@ -190,7 +193,13 @@ class RoutingSnapshot:
     def station_count(self) -> int:
         return self.public_count + self.private_count
 
+    @property
+    def enforced(self) -> bool:
+        return self.mode == "enforce"
+
     def dbt_vars(self) -> dict[str, object]:
+        if self.enforced:
+            return {ROUTING_RUN_ID_VAR: self.run_id, ROUTING_MODE_VAR: self.mode}
         return {ROUTING_RUN_ID_VAR: self.run_id}
 
 
@@ -206,13 +215,29 @@ def validate_routing_mode(mode: str) -> str:
         raise ValueError(
             f"ROUTING_MODE must be one of {', '.join(ROUTING_MODES)}, got {mode!r}."
         )
-    if mode not in SUPPORTED_ROUTING_MODES:
-        raise ValueError(
-            f"ROUTING_MODE={mode!r} is not supported yet: no model acts on the "
-            "snapshot until DATA 06, so the run would record a reconciliation "
-            "that never happened. Use 'report'."
-        )
     return mode
+
+
+def check_enforce_preconditions(
+    snapshot: RoutingSnapshot, *, min_public_stations: int
+) -> None:
+    """Refuse to enforce a snapshot that would empty public gold.
+
+    With no policies loaded every station is private by default; enforcing that
+    snapshot would remove every station from respira_gold and from the public
+    map. Report snapshots are never checked: they change nothing.
+    """
+    if not snapshot.enforced:
+        return
+    if snapshot.public_count < min_public_stations:
+        raise RoutingSnapshotError(
+            "ROUTING_MODE=enforce refused: the routing snapshot has "
+            f"{snapshot.public_count} public station(s) "
+            f"({snapshot.default_private_count} private by default), fewer than "
+            f"ROUTING_ENFORCE_MIN_PUBLIC_STATIONS={min_public_stations}. Load the "
+            "publication policies first, or go back to ROUTING_MODE=report. "
+            "respira_gold was not built."
+        )
 
 
 def validate_decisions(
@@ -318,7 +343,16 @@ def count_decisions(decisions: Iterable[StationDecision]) -> tuple[int, int, int
     return public, private, default_private
 
 
-def _reused_snapshot(connection, run_id: str, existing) -> RoutingSnapshot:
+def _reused_snapshot(connection, run_id: str, existing, mode: str) -> RoutingSnapshot:
+    if existing["mode"] != mode:
+        # A retry after ROUTING_MODE changed. A report snapshot can never be
+        # applied, and an enforce one must not be reported as if nothing acted
+        # on it; the next flow run takes a fresh snapshot in the new mode.
+        raise RoutingSnapshotError(
+            f"Routing snapshot {run_id} was taken in mode {existing['mode']!r} "
+            f"but ROUTING_MODE is now {mode!r}; start a new flow run instead of "
+            "retrying this one. The project's models were not run."
+        )
     drift = (
         connection.execute(_REUSED_SNAPSHOT_DRIFT_SQL, {"run_id": run_id})
         .mappings()
@@ -362,7 +396,7 @@ def take_routing_snapshot(engine: Engine, *, run_id: str, mode: str) -> RoutingS
                     .first()
                 )
                 if existing is not None:
-                    return _reused_snapshot(connection, run_id, existing)
+                    return _reused_snapshot(connection, run_id, existing, mode)
 
                 rows = connection.execute(_EFFECTIVE_POLICY_SQL).mappings().all()
                 unknown_public_codes = list(
@@ -467,7 +501,11 @@ def _publish_artifact(snapshot: RoutingSnapshot, logger) -> None:
     **({"cache_policy": NO_CACHE} if NO_CACHE is not None else {}),
 )
 def snapshot_station_routing(
-    engine: Engine, *, flow_run_id: str | None, mode: str
+    engine: Engine,
+    *,
+    flow_run_id: str | None,
+    mode: str,
+    min_public_stations: int = 1,
 ) -> RoutingSnapshot:
     logger = get_run_logger()
     snapshot = take_routing_snapshot(
@@ -494,4 +532,32 @@ def snapshot_station_routing(
             snapshot.stations_removed_since,
         )
     _publish_artifact(snapshot, logger)
+    # After the log and the artifact, so a refused snapshot still shows its
+    # counts.
+    check_enforce_preconditions(snapshot, min_public_stations=min_public_stations)
     return snapshot
+
+
+def enforce_snapshot_for_build(
+    engine: Engine, settings: Any, *, flow_run_id: str | None
+) -> RoutingSnapshot | None:
+    """Routing snapshot for flows other than project_pipeline that build gold.
+
+    canonical_measurement_backfill and dbt_build rebuild the project models
+    too. In report mode they call dbt exactly as before (None: no snapshot, no
+    vars). In enforce mode they must route like project_pipeline, or dbt
+    refuses to build gold (gold_routing.sql); they take their own snapshot,
+    after the station inventory sync and before the gold models. They never
+    reconcile or apply it: deleting rows gold no longer may publish is
+    project_pipeline's job, and that run diffs against the last applied
+    snapshot, which theirs never is.
+    """
+    mode = validate_routing_mode(settings.ROUTING_MODE)
+    if mode != "enforce":
+        return None
+    return snapshot_station_routing(
+        engine,
+        flow_run_id=flow_run_id,
+        mode=mode,
+        min_public_stations=settings.ROUTING_ENFORCE_MIN_PUBLIC_STATIONS,
+    )

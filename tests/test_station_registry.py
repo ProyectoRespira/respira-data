@@ -275,7 +275,10 @@ def _run_pipeline(project: ProjectConfig, *, inventory_status: str = "success"):
         "get_engine": MagicMock(return_value=MagicMock()),
         "get_settings": MagicMock(
             return_value=SimpleNamespace(
-                DBT_TARGET="prod", SLACK_WEBHOOK_URL=None, ROUTING_MODE="report"
+                DBT_TARGET="prod",
+                SLACK_WEBHOOK_URL=None,
+                ROUTING_MODE="report",
+                ROUTING_ENFORCE_MIN_PUBLIC_STATIONS=1,
             )
         ),
         "get_project_config": MagicMock(return_value=project),
@@ -387,7 +390,8 @@ def test_gold_stations_refuses_to_rebuild_from_an_empty_registry():
     stations = _read("dbt/models/projects/respira_gold/gold/stations.sql")
     macro = _read("dbt/macros/assert_station_id_registry_not_empty.sql")
 
-    assert 'pre_hook="{{ assert_station_id_registry_not_empty() }}"' in stations
+    # Gold's stations also carries the routing snapshot guard (DATA 06).
+    assert '"{{ assert_station_id_registry_not_empty() }}",' in stations
     # respira_private's stations reads the same int_station_id_map.
     private_stations = _read(
         "dbt/models/projects/respira_private/serving/respira_private__stations.sql"
@@ -451,7 +455,9 @@ def test_dbt_build_syncs_the_inventory_before_the_project_models(monkeypatch):
 
     monkeypatch.setattr(dbt_build_module.subprocess, "run", _run)
     monkeypatch.setattr(
-        dbt_build_module, "get_settings", lambda: SimpleNamespace(DBT_PROJECT_DIR=".")
+        dbt_build_module,
+        "get_settings",
+        lambda: SimpleNamespace(DBT_PROJECT_DIR=".", ROUTING_MODE="report"),
     )
     monkeypatch.setattr(dbt_build_module, "get_engine", lambda _s: _Engine())
     monkeypatch.setattr(dbt_build_module, "list_project_configs", lambda: [project])
@@ -498,7 +504,9 @@ def test_dbt_build_builds_respira_private_after_gold(monkeypatch):
 
     monkeypatch.setattr(dbt_build_module.subprocess, "run", _run)
     monkeypatch.setattr(
-        dbt_build_module, "get_settings", lambda: SimpleNamespace(DBT_PROJECT_DIR=".")
+        dbt_build_module,
+        "get_settings",
+        lambda: SimpleNamespace(DBT_PROJECT_DIR=".", ROUTING_MODE="report"),
     )
     monkeypatch.setattr(dbt_build_module, "get_engine", lambda _s: _Engine())
     monkeypatch.setattr(
