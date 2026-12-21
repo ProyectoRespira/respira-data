@@ -252,7 +252,11 @@ def test_warehouse_bootstrap_provisions_station_overrides(monkeypatch):
         "ensure_respira_control",
         lambda _engine, **_kwargs: calls.append("respira_control"),
     )
-    for name in ("ensure_respira_control_views", "ensure_station_registry_seed_table"):
+    for name in (
+        "ensure_respira_control_views",
+        "ensure_station_registry_seed_table",
+        "ensure_respira_gold_backend_grants",
+    ):
         if hasattr(warehouse_bootstrap_flow, name):
             monkeypatch.setattr(
                 warehouse_bootstrap_flow,

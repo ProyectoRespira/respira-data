@@ -34,6 +34,21 @@ models:
       respira_gold:
         gold:
           +schema: respira_gold
+          # Only the serving relations respira-webapp maps are readable by the
+          # public backend role; the int_* views and measurements_silver_wide
+          # cover private stations too. dbt recreates these, which drops
+          # their grants, so the hook re-grants SELECT in the same
+          # transaction. warehouse_bootstrap
+          # (pipelines/sql/08_respira_gold_backend_grants.sql) revokes
+          # everything else and keeps default privileges from granting more.
+          stations:
+            +post-hook: "{{ grant_backend_select() }}"
+          regions:
+            +post-hook: "{{ grant_backend_select() }}"
+          station_readings_gold:
+            +post-hook: "{{ grant_backend_select() }}"
+          region_readings_gold:
+            +post-hook: "{{ grant_backend_select() }}"
         inference:
           +schema: respira_gold
       # Institutional serving: every air-quality station, public or private.
