@@ -18,6 +18,7 @@ STATION_OVERRIDES_SQL = SQL_DIR / "04_station_overrides_table.sql"
 RESPIRA_CONTROL_SQL = SQL_DIR / "05_respira_control.sql"
 RESPIRA_CONTROL_VIEWS_SQL = SQL_DIR / "06_respira_control_views.sql"
 STATION_REGISTRY_SEED_SQL = SQL_DIR / "07_station_registry_seed.sql"
+RESPIRA_GOLD_BACKEND_GRANTS_SQL = SQL_DIR / "08_respira_gold_backend_grants.sql"
 logger = logging.getLogger(__name__)
 _DOLLAR_QUOTE_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
@@ -365,4 +366,32 @@ def ensure_station_registry_seed_table(engine: Engine) -> None:
         raise RuntimeError(
             "Unable to create respira_control.station_id_registry_seed; it "
             "needs the respira_control schema from ensure_respira_control."
+        ) from exc
+
+
+def ensure_respira_gold_backend_grants(engine: Engine, *, backend_role: str) -> None:
+    """Limit the public backend role to the serving relations of respira_gold.
+
+    respira_gold's int_* views and measurements_silver_wide cover every
+    station, private ones included; the backend must read only the serving
+    relations respira-webapp maps. Revokes the rest, removes the default
+    privileges that granted it every new relation, grants SELECT on the
+    serving ones, and fails if the outcome still lets the backend read a
+    non-serving relation. Must run as the user dbt builds with: default
+    privileges are per creating role. Raises on failure, like the other
+    grant steps: a bootstrap that reports success with the backend still able
+    to read private stations would hide the gap it closes.
+    """
+    _validate_role_name(backend_role, "BACKEND_DB_ROLE")
+
+    sql = RESPIRA_GOLD_BACKEND_GRANTS_SQL.read_text(encoding="utf-8")
+    statements = _split_sql_statements(sql.format(backend_role=backend_role))
+
+    try:
+        execute_statements(engine, statements)
+    except SQLAlchemyError as exc:
+        raise RuntimeError(
+            "Unable to limit the backend role to the serving relations of "
+            "respira_gold; it may still read private stations through the "
+            "internal views."
         ) from exc

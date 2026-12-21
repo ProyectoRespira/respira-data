@@ -582,7 +582,11 @@ def _patch_bootstrap(monkeypatch, calls: list[str]):
     )
     # Steps later changes add after respira_control (DATA 03 views, registry
     # seed table); stubbed so this test only exercises the bootstrap wiring.
-    for name in ("ensure_respira_control_views", "ensure_station_registry_seed_table"):
+    for name in (
+        "ensure_respira_control_views",
+        "ensure_station_registry_seed_table",
+        "ensure_respira_gold_backend_grants",
+    ):
         if hasattr(warehouse_bootstrap_flow, name):
             monkeypatch.setattr(
                 warehouse_bootstrap_flow,

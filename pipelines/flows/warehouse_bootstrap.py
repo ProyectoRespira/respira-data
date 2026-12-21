@@ -8,6 +8,7 @@ from pipelines.tasks.db import (
     ensure_project_inference_tables,
     ensure_respira_control,
     ensure_respira_control_views,
+    ensure_respira_gold_backend_grants,
     ensure_station_overrides_table,
     ensure_station_registry_seed_table,
     get_engine,
@@ -59,6 +60,14 @@ def warehouse_bootstrap() -> None:
         # backend both resolve publication through effective_station_policy.
         logger.info("Ensuring respira_control views")
         ensure_respira_control_views(engine, backend_role=settings.BACKEND_DB_ROLE)
+
+        # The backend reads only the serving relations of respira_gold, never
+        # the internal views that cover private stations. After the inference
+        # tables and station_overrides, which it grants on or leaves alone.
+        logger.info("Ensuring respira_gold backend grants")
+        ensure_respira_gold_backend_grants(
+            engine, backend_role=settings.BACKEND_DB_ROLE
+        )
 
         # Marker the one-off initial load writes; the registry sync refuses to
         # assign ids without it. Needs the respira_control schema.

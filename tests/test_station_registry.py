@@ -161,7 +161,11 @@ def test_warehouse_bootstrap_creates_the_views_after_the_tables(monkeypatch):
         warehouse_bootstrap_flow, "get_engine", lambda _settings: _Engine()
     )
     monkeypatch.setattr(warehouse_bootstrap_flow, "list_project_configs", lambda: [])
-    for name in ("ensure_ops_audit_tables", "ensure_station_overrides_table"):
+    for name in (
+        "ensure_ops_audit_tables",
+        "ensure_station_overrides_table",
+        "ensure_respira_gold_backend_grants",
+    ):
         monkeypatch.setattr(
             warehouse_bootstrap_flow,
             name,
