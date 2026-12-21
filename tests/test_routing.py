@@ -404,7 +404,7 @@ def test_missing_control_relation_fails_the_snapshot():
         take_routing_snapshot(_engine_for(connection), run_id="r", mode="report")
 
 
-@pytest.mark.parametrize("mode", ["shadow", "Report", "enforce"])
+@pytest.mark.parametrize("mode", ["shadow", "Report", "Enforce", ""])
 def test_unsupported_mode_is_rejected_before_touching_the_database(mode):
     engine = MagicMock()
 
@@ -414,10 +414,125 @@ def test_unsupported_mode_is_rejected_before_touching_the_database(mode):
     engine.connect.assert_not_called()
 
 
-def test_enforce_is_rejected_until_the_models_act_on_it():
-    with pytest.raises(ValueError, match="DATA 06"):
-        routing.validate_routing_mode("enforce")
+def test_both_modes_are_accepted():
     assert routing.validate_routing_mode("report") == "report"
+    assert routing.validate_routing_mode("enforce") == "enforce"
+
+
+def test_enforce_snapshot_is_written_in_enforce_mode_and_tells_dbt_to_route():
+    connection = _FakeConnection(_valid_rows())
+
+    snapshot = take_routing_snapshot(
+        _engine_for(connection), run_id="flow-run-1", mode="enforce"
+    )
+
+    assert snapshot.enforced is True
+    (_run_kind, run_params), _stations = connection.inserts
+    assert run_params["mode"] == "enforce"
+    assert snapshot.dbt_vars() == {
+        "routing_run_id": "flow-run-1",
+        "routing_mode": "enforce",
+    }
+
+
+def test_report_snapshot_keeps_the_dbt_vars_of_before_data_06():
+    # Report runs must call dbt exactly as before: no routing_mode var, so the
+    # gold models render the SQL they always did.
+    snapshot = RoutingSnapshot(
+        run_id="r",
+        mode="report",
+        public_count=0,
+        private_count=3,
+        default_private_count=3,
+    )
+    assert snapshot.enforced is False
+    assert snapshot.dbt_vars() == {"routing_run_id": "r"}
+
+
+@pytest.mark.parametrize(
+    ("existing_mode", "mode"), [("report", "enforce"), ("enforce", "report")]
+)
+def test_retry_after_the_mode_changed_is_refused(existing_mode, mode):
+    connection = _FakeConnection(
+        rows=_valid_rows(),
+        existing_run={
+            "mode": existing_mode,
+            "public_count": 2,
+            "private_count": 2,
+            "default_private_count": 1,
+        },
+    )
+
+    with pytest.raises(RoutingSnapshotError, match="start a new flow run"):
+        take_routing_snapshot(_engine_for(connection), run_id="r", mode=mode)
+
+    assert connection.inserts == []
+
+
+@pytest.mark.parametrize(
+    ("public_count", "minimum", "refused"),
+    [(0, 1, True), (2, 3, True), (3, 3, False), (0, 0, False)],
+)
+def test_enforce_refuses_a_snapshot_below_the_public_minimum(
+    public_count, minimum, refused
+):
+    snapshot = RoutingSnapshot(
+        run_id="r",
+        mode="enforce",
+        public_count=public_count,
+        private_count=5,
+        default_private_count=5,
+    )
+    if refused:
+        with pytest.raises(RoutingSnapshotError, match="ROUTING_ENFORCE_MIN"):
+            routing.check_enforce_preconditions(snapshot, min_public_stations=minimum)
+    else:
+        routing.check_enforce_preconditions(snapshot, min_public_stations=minimum)
+
+
+def test_report_snapshot_without_public_stations_is_fine():
+    # Demo today: no policies, every station private by default. Report mode
+    # changes nothing, so it must keep running.
+    snapshot = RoutingSnapshot(
+        run_id="r",
+        mode="report",
+        public_count=0,
+        private_count=5,
+        default_private_count=5,
+    )
+    routing.check_enforce_preconditions(snapshot, min_public_stations=1)
+
+
+def test_task_refuses_an_enforce_snapshot_without_public_stations_after_reporting():
+    rows = [_row("PRIV-SECRET-1", 1), _row("PRIV-SECRET-2", 2)]
+    connection = _FakeConnection(rows)
+
+    with (
+        patch.object(routing, "_publish_artifact") as mock_artifact,
+        patch.object(routing, "get_run_logger", return_value=MagicMock()),
+        pytest.raises(RoutingSnapshotError, match="0 public station"),
+    ):
+        getattr(
+            routing.snapshot_station_routing, "fn", routing.snapshot_station_routing
+        )(_engine_for(connection), flow_run_id="flow-run-1", mode="enforce")
+
+    mock_artifact.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["report", "enforce"])
+def test_enforce_snapshot_for_build_only_snapshots_in_enforce(mode):
+    settings = MagicMock(ROUTING_MODE=mode, ROUTING_ENFORCE_MIN_PUBLIC_STATIONS=1)
+    with patch.object(routing, "snapshot_station_routing") as mock_snapshot:
+        result = routing.enforce_snapshot_for_build(
+            MagicMock(), settings, flow_run_id="f"
+        )
+    if mode == "report":
+        assert result is None
+        mock_snapshot.assert_not_called()
+    else:
+        assert result is mock_snapshot.return_value
+        mock_snapshot.assert_called_once()
+        assert mock_snapshot.call_args.kwargs["mode"] == "enforce"
 
 
 def test_task_reports_counts_only(caplog):

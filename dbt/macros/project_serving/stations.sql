@@ -1,6 +1,17 @@
-{% macro project_serving_stations(project_code) -%}
+{#-
+  published_only (respira_gold with ROUTING_MODE=enforce): only the stations
+  in int_published_stations, i.e. public in the run's routing snapshot with a
+  publish_from already reached. A private or unpolicied station is not in the
+  table at all.
+-#}
+{% macro project_serving_stations(project_code, published_only=false) -%}
 with stations as (
   select * from {{ project_ref(project_code, 'int_air_quality_stations') }}
+  {%- if published_only %}
+  where id in (
+    select core_station_id from {{ ref('int_published_stations') }}
+  )
+  {%- endif %}
 ),
 
 station_id_map as (

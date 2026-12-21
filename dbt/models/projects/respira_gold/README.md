@@ -105,6 +105,14 @@ Table respira_gold.inference_results {
 - The project-scoped models that respira_private also builds (the `int_project_*` scope, the hourly station chain, regions, `stations`, `station_readings_gold`) keep their SQL in `dbt/macros/project_serving/<model>.sql`. The files in `gold/` only call the macro with `'respira_gold'`; edit the macro to change either project.
 - `int_station_id_map` is not duplicated: respira_private reads this one, so station ids match across both schemas.
 
+### Publication routing (DATA 06)
+- `int_published_stations` lists the stations gold may publish in this run: public in the run's routing snapshot (`respira_control.station_routing`, var `routing_run_id`) with `publish_from` not later than the snapshot time.
+- `ROUTING_MODE=report` (var `routing_mode`, falling back to the `ROUTING_MODE` environment variable): every model renders the SQL it rendered before routing existed; nothing reads `int_published_stations`.
+- `ROUTING_MODE=enforce`: `stations`, `station_readings_gold` (and `int_measurements_hourly` under it, so even the 24-hour AQI never sees data from before `publish_from`), `regions.has_pattern_data`, `int_region_weather_stations` and `measurements_silver_wide` read their stations from `int_published_stations`. `region_readings_gold`, `station_inference_features`, inference and social read those, so they follow. Weather stations are not routed.
+- Fail closed: in enforce mode a gold model compiled without `routing_run_id` raises, and the pre-hook of `int_published_stations` (and of `stations`) raises when the snapshot does not exist or was not taken in enforce mode, so `stations` is never replaced by an empty table.
+- What enforce alone does not do: incremental tables keep the rows earlier runs wrote. Rows of a station that became private, or that predate a later `publish_from`, are removed by the reconciliation step (DATA 07); until then `routing_no_unpublished_station_in_gold` / `routing_no_reading_before_publish_from` fail.
+- The `int_*` views in this schema (`int_air_quality_stations`, `int_station_id_map`, `int_station_catalog`, ...) list every station, private ones included: the inventory sync and respira_private need them. They are not part of the backend contract.
+
 ### Region generation
 - If `regions_seed` is empty, each air-quality station becomes its own region.
 - `station_region_seed` can override station → region assignments (and can include weather stations too).
