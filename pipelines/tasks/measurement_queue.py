@@ -63,11 +63,13 @@ def _cleanup_measurement_timestamp_queue(
     # The caller invokes this task only after silver publish, stream-state
     # refresh, and scoped smoke-test gates. Those gates are the durable proof
     # that every queue row in this successful scope is eligible for retention.
+    # Only unmarked rows: re-marking the whole retained queue on every run
+    # rewrote it, and all its indexes, once an hour.
     mark_query = text(
         f"""
         update {INTERMEDIATE_SCHEMA}.{TIMESTAMP_QUEUE_TABLE} q
         set cleanup_eligible_at = now()
-        where {" and ".join(scope_clauses)}
+        where {" and ".join([*scope_clauses, "q.cleanup_eligible_at is null"])}
         """
     )
 

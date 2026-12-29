@@ -1,7 +1,10 @@
 {{ config(
   materialized='incremental',
   unique_key=['region_id','date_utc'],
-  incremental_strategy='merge'
+  incremental_strategy='merge',
+  indexes=[
+    {'columns': ['region_id', 'date_utc']}
+  ]
 ) }}
 
 {%- set region_station_freshness_hours = var('region_station_freshness_hours', 6) -%}
