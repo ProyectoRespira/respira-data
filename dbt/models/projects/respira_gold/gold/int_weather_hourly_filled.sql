@@ -1,5 +1,9 @@
 {{ config(materialized='view') }}
 
+-- Reads the weather stations' own streams instead of int_station_hourly_wide:
+-- the filter cannot reach through that view, so each run scanned the whole
+-- measurement history of every station. Same hourly averages (per source, then
+-- across sources) and same variables, so the rows are identical.
 with observed as (
   select
     w.station_id,
@@ -11,9 +15,26 @@ with observed as (
     w.wind_speed,
     sin(radians(w.wind_dir)) as wind_dir_sin,
     cos(radians(w.wind_dir)) as wind_dir_cos
-  from {{ ref('int_station_hourly_wide') }} w
-  join {{ ref('int_weather_stations') }} s
-    on s.code = w.station_code
+  from (
+    select station_id, station_code, date_hour as date_localtime,
+      avg(value_hourly) filter (where variable_code = 'temperature_c') as temperature_c,
+      avg(value_hourly) filter (where variable_code = 'hum') as humidity,
+      avg(value_hourly) filter (where variable_code = 'pres') as pressure,
+      avg(value_hourly) filter (where variable_code = 'wspd') as wind_speed,
+      avg(value_hourly) filter (where variable_code = 'wdir') as wind_dir
+    from (
+      select st.id as station_id, st.code as station_code, dv.code as variable_code,
+        ps.data_source_id, date_trunc('hour', m.timestamp) as date_hour,
+        avg(m.value_parsed) as value_hourly
+      from {{ ref('int_weather_stations') }} st
+      join {{ ref('int_project_streams') }} ps on ps.station_id = st.id
+      join {{ ref('dim_variables') }} dv on dv.id = ps.variable_id
+      join {{ ref('fct_measurements_silver') }} m on m.stream_id = ps.id
+      where dv.code in ('pm1','pm25','pm10','temperature_c','hum','pres','wspd','wdir')
+      group by 1,2,3,4,5
+    ) hourly
+    group by 1,2,3
+  ) w
 ),
 
 station_bounds as (
